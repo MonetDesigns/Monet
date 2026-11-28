@@ -75,10 +75,17 @@ pub fn tessellate(path: &BezPath, rule: FillRule) -> Triangles {
 /// A kurbo path as a lyon path (move/line/quad/cubic/close, no loss).
 fn to_lyon(path: &BezPath) -> LyonPath {
     let mut builder = LyonPath::builder();
+    let mut open = false;
     for element in path.elements() {
         match *element {
             figcraft_geom::kurbo::PathEl::MoveTo(p) => {
+                // kurbo allows several open subpaths in one path; lyon's builder requires each
+                // subpath to be ended before the next `begin`, even when it is not closed.
+                if open {
+                    builder.end(false);
+                }
                 builder.begin(lyon_path::math::point(p.x as f32, p.y as f32));
+                open = true;
             }
             figcraft_geom::kurbo::PathEl::LineTo(p) => {
                 builder.line_to(lyon_path::math::point(p.x as f32, p.y as f32));
@@ -93,8 +100,14 @@ fn to_lyon(path: &BezPath) -> LyonPath {
                     lyon_path::math::point(p.x as f32, p.y as f32),
                 );
             }
-            figcraft_geom::kurbo::PathEl::ClosePath => builder.end(true),
+            figcraft_geom::kurbo::PathEl::ClosePath => {
+                builder.end(true);
+                open = false;
+            }
         }
+    }
+    if open {
+        builder.end(false);
     }
     builder.build()
 }
@@ -149,5 +162,19 @@ mod tests {
         path.apply_affine(Affine::rotate(0.4));
         let tris = tessellate(&path, FillRule::Winding);
         assert!((tris.area() - 3600.0).abs() < 40.0, "rotated area {}", tris.area());
+    }
+
+    #[test]
+    fn several_open_subpaths_do_not_panic() {
+        // Real documents carry icons and strokes as one path with several open subpaths. kurbo
+        // represents that as repeated `MoveTo`; lyon requires the previous subpath to be ended
+        // before the next one begins.
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((20.0, 0.0));
+        path.move_to((30.0, 0.0));
+        path.line_to((50.0, 0.0));
+        let tris = tessellate(&path, FillRule::Winding);
+        assert!(tris.is_empty() || tris.tris.len() % 3 == 0);
     }
 }
