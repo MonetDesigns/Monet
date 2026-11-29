@@ -871,6 +871,41 @@ fn box_radii(sigma: f32) -> [u32; 3] {
     [r(0), r(1), r(2)]
 }
 
+/// Wall-clock marks for one `render` call, printed when `MONET_PROFILE` is set.
+///
+/// Encoding a frame and executing it are different numbers: the shadow chain encodes in 0.3 ms and
+/// then sits for 9 ms in `submit`, which means the GPU is the queue and the box-blur tap loop is the
+/// work. Without the split it is tempting to "optimize" the encoder.
+struct Profile {
+    marks: Vec<(&'static str, std::time::Instant)>,
+}
+
+impl Profile {
+    fn new() -> Self {
+        Self { marks: vec![("start", std::time::Instant::now())] }
+    }
+
+    fn mark(&mut self, label: &'static str) {
+        if std::env::var_os("MONET_PROFILE").is_some() {
+            self.marks.push((label, std::time::Instant::now()));
+        }
+    }
+
+    fn report(&self) {
+        if std::env::var_os("MONET_PROFILE").is_none() {
+            return;
+        }
+        let mut parts = Vec::new();
+        for pair in self.marks.windows(2) {
+            parts.push(format!("{}={:.2}", pair[0].0, (pair[1].1 - pair[0].1).as_secs_f64() * 1e3));
+        }
+        if let (Some(first), Some(last)) = (self.marks.first(), self.marks.last()) {
+            parts.push(format!("total={:.2}", (last.1 - first.1).as_secs_f64() * 1e3));
+        }
+        eprintln!("PROFILE {}", parts.join(" "));
+    }
+}
+
 struct Target {
     width: u32,
     height: u32,
@@ -2928,7 +2963,9 @@ impl Renderer {
         };
 
         let clear = scene.clear;
+        let mut profile = Profile::new();
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        profile.mark("resources");
 
         // Shadows first: each silhouette into its own target, then six box passes (the CPU's blur).
         if let Some((_, bind_shadow)) = shadow_bind.as_ref() {
@@ -3042,6 +3079,7 @@ impl Renderer {
             }
         }
 
+        profile.mark("offscreen");
         // Group layers are self-contained (no backdrop), so they can all be drawn before the
         // frame pass. Nested groups were appended after their parent, so reverse order prepares
         // children first. Groups never contain a mask (the scene builder refuses that), so the
@@ -3455,7 +3493,9 @@ impl Renderer {
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
+        profile.mark("encode");
         self.queue.submit(Some(encoder.finish()));
+        profile.mark("submit");
 
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(RenderError::Device(format!("the GPU rejected the frame: {error}")));
@@ -3467,6 +3507,7 @@ impl Renderer {
             let _ = tx.send(result);
         });
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        profile.mark("readback");
         let mapped = rx.recv().ok().and_then(Result::ok);
         if mapped.is_none() {
             return Err(RenderError::Device("the frame could not be read back".into()));
@@ -3481,6 +3522,8 @@ impl Renderer {
         }
         drop(view);
         target.readback.unmap();
+        profile.mark("copy");
+        profile.report();
         Ok(out)
     }
 }
