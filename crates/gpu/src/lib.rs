@@ -31,6 +31,9 @@ pub mod prefs;
 pub mod scene;
 
 #[cfg(feature = "wgpu")]
+pub mod manifest;
+
+#[cfg(feature = "wgpu")]
 pub mod pipeline_backend;
 
 #[cfg(feature = "wgpu")]

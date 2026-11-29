@@ -1530,10 +1530,14 @@ pub(super) fn patch_job(doc: Arc<Document>, page: NodeId, view: View, bands: &[f
 /// 那条慢路径正是用户看到的「放大要等几秒」；GPU 接得住时就没有这段等待。
 pub fn preview_with(job: &Job, retained: &mut Retained) -> Option<Done> {
     let view = coarse_view(&job.view);
+    // 带外置材质的页面：GPU 底图里没有「材质项」，这个节点会被画成自己的填充，粗预览再经
+    // 离屏合成就折射自己。这类页面继续走 CPU 粗栅格 —— 慢，但和精修是同一张图。
     #[cfg(feature = "gpu")]
-    if let Some(mut d) = run_gpu(job, &view) {
-        d.coarse = true;
-        return Some(d);
+    if !page_has_material(job) {
+        if let Some(mut d) = run_gpu(job, &view) {
+            d.coarse = true;
+            return Some(d);
+        }
     }
     guarded(retained, |r| run(job, &view, r, true, None))
 }
@@ -1905,6 +1909,15 @@ impl Worker {
     pub fn wake(&self) -> &Arc<dyn Fn() + Send + Sync> {
         &self.wake
     }
+}
+
+/// Whether any node on this page is bound to an external `.wgsl` material.
+#[cfg(feature = "gpu")]
+fn page_has_material(job: &Job) -> bool {
+    job.doc
+        .subtree(job.page)
+        .into_iter()
+        .any(|id| job.doc.node(id).is_some_and(|n| n.plugin_data.contains_key(crate::wgsl_material::BINDING_KEY)))
 }
 
 /// 用 GPU 画这一帧；这一帧 GPU 画不忠实（文字 / 描边 / 效果 / 混合 / 蒙版 / 图片填充…）、

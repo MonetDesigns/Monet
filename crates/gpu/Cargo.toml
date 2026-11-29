@@ -12,7 +12,7 @@ workspace = true
 # GPU canvas turn this feature on. The rest of the crate (scene IR, prefs, diffs) builds anywhere.
 [features]
 default = []
-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:naga"]
 
 [dependencies]
 figcraft-geom = { workspace = true }
@@ -31,6 +31,10 @@ tiny-skia = { workspace = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 wgpu = { version = "30", optional = true }
 pollster = { version = "0.4", optional = true }
+# Material reflection: the shader is the source of truth for its bindings and its uniform layout.
+# Pinned to the version `wgpu` itself validates with, so a shader parses here exactly as it does
+# there — `wgsl-in` alone is all this needs (no backends, no writer).
+naga = { version = "30", optional = true, default-features = false, features = ["wgsl-in"] }
 
 [dev-dependencies]
 figcraft-format = { workspace = true }
