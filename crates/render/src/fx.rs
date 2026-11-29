@@ -1,25 +1,7 @@
-//! Raster effects on premultiplied RGBA8 pixmaps: blur (3× box ≈ Gaussian), dilate/erode (spread),
-//! alpha extraction and tinting.
+//! Raster effects on premultiplied RGBA8 pixmaps: blur (a tent, Figma's kernel), dilate/erode
+//! (spread), alpha extraction and tinting.
 
 use tiny_skia::Pixmap;
-
-/// Box radii for three passes approximating a Gaussian of `sigma` (Kovesi).
-fn box_sizes(sigma: f64) -> [usize; 3] {
-    let n = 3.0;
-    let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
-    let mut wl = w_ideal.floor() as i64;
-    if wl % 2 == 0 {
-        wl -= 1;
-    }
-    let wu = wl + 2;
-    let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f64 - 4.0 * n * wl as f64 - 3.0 * n) / (-4.0 * wl as f64 - 4.0);
-    let m = m_ideal.round() as i64;
-    let r = |i: i64| -> usize {
-        let w = if i < m { wl } else { wu };
-        ((w.max(1) - 1) / 2) as usize
-    };
-    [r(0), r(1), r(2)]
-}
 
 /// Pixmaps from this many pixels blur and transpose in parallel (desktop).
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,55 +28,6 @@ fn row_jobs(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, job: impl Fn(&[[u8; 
         return;
     }
     src.chunks(n).zip(dst.chunks_mut(n)).for_each(|(s, d)| job(s, d));
-}
-
-/// One row box-blurred by radius `r` (transparent past its ends) into `dst`, the same length.
-fn box_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize) {
-    if r == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let div = (2 * r + 1) as u32;
-    let mut acc = [0u32; 4];
-    for p in src.iter().take(r + 1) {
-        for (a, c) in acc.iter_mut().zip(p) {
-            *a += u32::from(*c);
-        }
-    }
-    for (x, d) in dst.iter_mut().enumerate() {
-        *d = acc.map(|a| (a / div) as u8);
-        if let Some(p) = src.get(x + r + 1) {
-            for (a, c) in acc.iter_mut().zip(p) {
-                *a += u32::from(*c);
-            }
-        }
-        if let Some(p) = x.checked_sub(r).and_then(|i| src.get(i)) {
-            for (a, c) in acc.iter_mut().zip(p) {
-                *a = a.saturating_sub(u32::from(*c));
-            }
-        }
-    }
-}
-
-/// Box-blur each `w`-pixel row of `src` by each of `radii` in turn into `dst`. A row is blurred
-/// through all passes while it is in cache; a transparent row stays transparent.
-fn box_blur_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, radii: [usize; 3]) {
-    if w == 0 {
-        return;
-    }
-    row_jobs(src, dst, w, |s, d| {
-        let mut t = vec![[0u8; 4]; w];
-        for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
-            if s.iter().all(|p| *p == [0; 4]) {
-                d.fill([0; 4]);
-                continue;
-            }
-            let t = t.get_mut(..s.len()).unwrap_or_default();
-            box_blur_row(s, d, radii[0]);
-            box_blur_row(d, t, radii[1]);
-            box_blur_row(t, d, radii[2]);
-        }
-    });
 }
 
 /// `src` (`w` × `h` pixels) transposed into `dst` (`h` × `w`), a block of columns at a time.
@@ -139,42 +72,85 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
 /// The weights one tent pass applies along a row: `r + 1 - |i|` for `i` in `-r..=r`, so the divisor
 /// is `(r + 1)^2` and everything stays integer. Samples past an end are dropped (zero padding), the
 /// same convention `box_blur_row` uses.
-fn tent_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize) {
+///
+/// A tent of half-width `r` is two box passes of width `r + 1`, so the row is summed twice and a
+/// second difference of that double prefix sum gives every output in constant time: `r` only enters
+/// the indices and the divisor. The running sums stay exact in `u64`, which matters at the documented
+/// 10,000 radius where `(r + 1)^2` is 10^8 — a per-pass divide would not match the direct sum.
+fn tent_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize, scratch: &mut Vec<[u64; 4]>) {
+    let w = src.len();
+    if w == 0 {
+        return;
+    }
     if r == 0 {
         dst.copy_from_slice(src);
         return;
     }
-    let w = src.len();
-    let norm = ((r + 1) * (r + 1)) as u32;
-    for (x, d) in dst.iter_mut().enumerate() {
-        let mut acc = [0u32; 4];
-        let lo = x.saturating_sub(r);
-        let hi = (x + r).min(w - 1);
-        for sx in lo..=hi {
-            let d = (sx as isize - x as isize).unsigned_abs();
-            let k = (r + 1 - d) as u32;
-            let p = src[sx];
-            acc[0] += k * u32::from(p[0]);
-            acc[1] += k * u32::from(p[1]);
-            acc[2] += k * u32::from(p[2]);
-            acc[3] += k * u32::from(p[3]);
+    // `scratch[i]` = Σ_{j<=i} (i - j + 1) · src[j]: the prefix of the prefix.
+    scratch.clear();
+    scratch.resize(w, [0u64; 4]);
+    let mut sum = [0u64; 4];
+    for (i, p) in src.iter().enumerate() {
+        for (s, c) in sum.iter_mut().zip(p) {
+            *s += u64::from(*c);
         }
-        *d = acc.map(|a| (a / norm) as u8);
+        let prev = if i == 0 { [0u64; 4] } else { scratch[i - 1] };
+        let mut cur = [0u64; 4];
+        for ((o, s), p) in cur.iter_mut().zip(prev).zip(sum) {
+            *o = s + p;
+        }
+        scratch[i] = cur;
+    }
+    let width = r as u64 + 1;
+    let norm = width * width;
+    let last = scratch[w - 1];
+    // Past the row the pixels are zero, so the prefix keeps rising by the row's total.
+    let at = |t: i64| -> [u64; 4] {
+        if t < 0 {
+            return [0u64; 4];
+        }
+        if (t as usize) < w {
+            return scratch[t as usize];
+        }
+        let extra = (t - (w as i64 - 1)) as u64;
+        let mut out = [0u64; 4];
+        for ((o, l), s) in out.iter_mut().zip(last).zip(sum) {
+            *o = l + extra * s;
+        }
+        out
+    };
+    for (x, d) in dst.iter_mut().enumerate() {
+        // The tent is centred on `x`: second difference of the double prefix at `x + r`.
+        let base = x as i64 + r as i64;
+        let (a, b, c) = (at(base), at(base - width as i64), at(base - 2 * width as i64));
+        let mut px = [0u8; 4];
+        for ch in 0..4 {
+            let v = a[ch] as i64 + c[ch] as i64 - 2 * b[ch] as i64;
+            px[ch] = (v.max(0) as u64 / norm) as u8;
+        }
+        *d = px;
     }
 }
 
 fn tent_blur_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, r: usize) {
-    for (s, d) in src.chunks(w.max(1)).zip(dst.chunks_mut(w.max(1))) {
-        tent_blur_row(s, d, r);
+    if w == 0 {
+        return;
     }
+    // One scratch row per job, reused across its rows: the double prefix is never materialised for
+    // the whole pixmap.
+    row_jobs(src, dst, w, |s, d| {
+        let mut scratch = Vec::new();
+        for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
+            tent_blur_row(s, d, r, &mut scratch);
+        }
+    });
 }
 
 /// Figma's blur: one tent convolution per axis, radius `2 sigma` pixels.
 ///
 /// The Figma shader (`RoundedRectangleBlur` in its wasm) convolves with `max(0, 1 - |h|)` in units
 /// of the blur radius, and the document's `sigma` is `radius / 2` — so the discrete radius here is
-/// `2 sigma`. Kept separate from [`blur`] until the GPU path switches over; `blur` is what every
-/// caller and parity test still uses.
+/// `2 sigma`. [`blur`] is this function: the CPU and the GPU both run one tent per axis.
 pub fn tent_blur(p: &mut Pixmap, sigma: f64) {
     if !(sigma.is_finite() && sigma > 0.0) {
         return;
@@ -396,74 +372,6 @@ mod tests {
         transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
     }
 
-    /// The blur as first written (one box pass at a time over the whole pixmap, bounds-checked
-    /// byte by byte): the faster one must give the same bytes.
-    #[allow(dead_code)]
-    fn reference_blur(p: &mut Pixmap, sigma: f64) {
-        fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-            if r == 0 {
-                dst.copy_from_slice(src);
-                return;
-            }
-            let div = (2 * r + 1) as u32;
-            for y in 0..h {
-                let row = y * w * 4;
-                let mut acc = [0u32; 4];
-                for x in 0..=r.min(w.saturating_sub(1)) {
-                    for c in 0..4 {
-                        acc[c] += u32::from(src.get(row + x * 4 + c).copied().unwrap_or(0));
-                    }
-                }
-                for x in 0..w {
-                    for c in 0..4 {
-                        if let Some(d) = dst.get_mut(row + x * 4 + c) {
-                            *d = (acc[c] / div) as u8;
-                        }
-                    }
-                    let add = x + r + 1;
-                    if add < w {
-                        for c in 0..4 {
-                            acc[c] += u32::from(src.get(row + add * 4 + c).copied().unwrap_or(0));
-                        }
-                    }
-                    if x >= r {
-                        let sub = x - r;
-                        for c in 0..4 {
-                            acc[c] = acc[c].saturating_sub(u32::from(src.get(row + sub * 4 + c).copied().unwrap_or(0)));
-                        }
-                    }
-                }
-            }
-        }
-        fn transpose(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
-            for y in 0..h {
-                for x in 0..w {
-                    let (s, d) = ((y * w + x) * 4, (x * h + y) * 4);
-                    dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                }
-            }
-        }
-        if !(sigma.is_finite() && sigma > 0.3) {
-            return;
-        }
-        let (w, h) = (p.width() as usize, p.height() as usize);
-        let radii = box_sizes(sigma.min(MAX_SIGMA));
-        let mut a = p.data().to_vec();
-        let mut b = vec![0u8; a.len()];
-        for r in radii {
-            box_blur_h(&a, &mut b, w, h, r);
-            std::mem::swap(&mut a, &mut b);
-        }
-        transpose(&a, &mut b, w, h);
-        std::mem::swap(&mut a, &mut b);
-        for r in radii {
-            box_blur_h(&a, &mut b, h, w, r);
-            std::mem::swap(&mut a, &mut b);
-        }
-        transpose(&a, &mut b, h, w);
-        p.data_mut().copy_from_slice(&b);
-    }
-
     /// The spread as first written (every pixel looks at its whole window).
     fn reference_morph(p: &mut Pixmap, r: i32) {
         if r == 0 {
@@ -559,6 +467,21 @@ mod tests {
         assert!(fast.data() == slow.data());
     }
 
+    /// A kernel wider than the row reads past both ends: the pixels there are zero, so the prefix
+    /// keeps rising instead of clamping. Checked against the direct sum on small pixmaps.
+    #[test]
+    fn a_tent_wider_than_the_pixmap_matches_the_direct_sum() {
+        for (i, (w, h)) in [(1, 1), (7, 3), (13, 5), (2, 9)].into_iter().enumerate() {
+            for sigma in [300.0, 5_000.0] {
+                let mut fast = noise(w, h, i as u32 + 13);
+                let mut slow = fast.clone();
+                blur(&mut fast, sigma);
+                reference_tent(&mut slow, sigma);
+                assert!(fast.data() == slow.data(), "{w}×{h} sigma {sigma}");
+            }
+        }
+    }
+
     #[test]
     fn morph_matches_the_reference_bytes() {
         for (i, (w, h)) in [(1, 1), (5, 9), (40, 31), (301, 17), (13, 290), (300, 230)].into_iter().enumerate() {
@@ -602,19 +525,11 @@ mod tests {
     fn a_tent_pass_falls_off_linearly() {
         let src = vec![[0u8, 0, 0, 255]; 5];
         let mut dst = vec![[0u8; 4]; 5];
-        tent_blur_row(&src, &mut dst, 1);
+        tent_blur_row(&src, &mut dst, 1, &mut Vec::new());
         // r = 1: [2, 1] / 4 at the left end (the sample past it is dropped), [1, 2, 1] / 4 inside.
         assert_eq!(dst[0][3], 191, "a dropped sample dims the end, exactly like box_blur_row");
         assert_eq!(dst[1][3], 255);
         assert_eq!(dst[2][3], 255);
         assert_eq!(dst[4][3], 191);
-    }
-
-    #[test]
-    fn box_sizes_sane() {
-        for s in [0.5, 1.0, 4.0, 50.0] {
-            let b = box_sizes(s);
-            assert!(b.iter().all(|r| *r < 1000));
-        }
     }
 }

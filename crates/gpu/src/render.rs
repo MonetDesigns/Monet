@@ -33,13 +33,10 @@ const SAMPLES: u32 = 4;
 /// device for several GiB before the first draw. Past this total the frame falls back to the CPU.
 const MAX_OFFSCREEN_BYTES: u64 = 512 * 1024 * 1024;
 
-/// A box-blur radius is a loop bound (`2r + 1` taps per axis), so this cap keeps a stray radius
+/// A tent radius widens the fragment loop (`2r + 1` taps per axis), so this cap keeps a stray radius
 /// from turning into tens of billions of texture reads. Larger blurs stay on the CPU.
 const MAX_BLUR_SIGMA: f32 = 128.0;
 
-/// How many of a shadow's six box passes to record. A diagnostic only: `MONET_SHADOW_BLUR_PASSES=0`
-/// renders the unblurred silhouette, which is wrong to look at but isolates the blur's GPU time from
-/// the silhouette and composite passes around it.
 /// The WGSL for one pass. `MONET_SHADER_DIR` overrides the built-in file by name, so an effect's
 /// implementation can be replaced without rebuilding the crate; a missing or unreadable override
 /// falls back to the embedded copy rather than failing the frame.
@@ -69,8 +66,11 @@ fn wgsl(name: &str) -> String {
     }
 }
 
+/// How many of a shadow's blur passes to record (one per axis). A diagnostic only:
+/// `MONET_SHADOW_BLUR_PASSES=0` renders the unblurred silhouette, which is wrong to look at but
+/// isolates the blur's GPU time from the silhouette and composite passes around it.
 fn shadow_blur_passes() -> usize {
-    std::env::var("MONET_SHADOW_BLUR_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(6).min(6)
+    std::env::var("MONET_SHADOW_BLUR_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(2)
 }
 
 /// Why a frame did not render on the GPU.
@@ -284,7 +284,7 @@ enum Cmd {
 
 /// One shadow to draw: its silhouette (one instance), the blur radius in device pixels, the tint and
 /// whether it is an inner shadow (masked by the shape's own coverage) or a drop shadow. The
-/// silhouette is rendered into an offscreen target, blurred by six box passes (three across, three
+/// silhouette is rendered into an offscreen target, blurred by one tent pass per axis (across, then
 /// down, exactly as `figcraft_render::fx::blur`), then drawn as a textured quad.
 struct ShadowPlan {
     first: u32,
@@ -377,8 +377,8 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         if !box_[0].is_finite() {
             box_ = [0.0, 0.0, 1.0, 1.0];
         }
-        // The blur reads 1.5 sigma outward (three box passes of radius sigma/2).
-        let reach = 1.5 * plan.sigma.max(0.0) + 2.0;
+        // The tent reads its radius outward: `2 sigma` in frame pixels, at any target scale.
+        let reach = 2.0 * plan.sigma.max(0.0) + 1.0;
         let mut x0 = (box_[0] - reach).floor().max(0.0);
         let mut y0 = (box_[1] - reach).floor().max(0.0);
         let mut x1 = (box_[2] + reach).ceil().min(frame[0] as f32);
@@ -401,9 +401,11 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         let mut scale = if sigma > MAX_BLUR_SIGMA { (sigma / MAX_BLUR_SIGMA).ceil() } else { 1.0 };
         // A shadow is low-frequency by construction, so its offscreen chain does not need full
         // resolution: half scale is a quarter of the pixels for both the caster pass and the blur,
-        // and the composite's bilinear tap puts it back. Small shadows keep 1:1 because their
-        // target is already a few thousand pixels.
-        if sigma >= 8.0 && scale < 2.0 {
+        // and the composite's bilinear tap puts it back. The tent is sharper than the box chain it
+        // replaced, and at sigma 10 the half-scale tap costs up to five levels on a gradient
+        // shadow's faint tail, over the parity contract — so half scale starts at sigma 16 (radius
+        // 32) and the target stays bounded to 2048 pixels on either axis.
+        if sigma >= 16.0 && scale < 2.0 {
             scale = 2.0;
         }
         // A normal shadow is bounded to its caster; at extreme zoom a caster can itself cover the
@@ -456,9 +458,9 @@ struct ShadowResources {
     cover_msaa_view: Option<wgpu::TextureView>,
     cover_view: Option<wgpu::TextureView>,
     cover: Option<wgpu::Texture>,
-    /// Six passes: inputs are silhouette → ping → pong → ping → pong → ping.
+    /// Two passes: inputs are silhouette → ping, outputs ping → pong.
     blur_binds: Vec<wgpu::BindGroup>,
-    /// The same six passes for the compute prefix-sum blur. A small radius is cheaper in the
+    /// The same two passes for the compute prefix-sum blur. A small radius is cheaper in the
     /// fragment loop (no dispatch, no shared-memory scan), so the frame picks per shadow.
     blur_compute_binds: Vec<wgpu::BindGroup>,
     /// Kept alive for the bind groups' uniform buffers.
@@ -525,7 +527,7 @@ struct ProgressiveParams {
 }
 
 /// A progressive blur's offscreen chain: one silhouette, one shared ping, and one eight-layer
-/// texture holding each level's final blur. The six box passes per level write into the shared ping
+/// texture holding each level's final blur. The two tent passes per level write into the shared ping
 /// on even passes and into that level's layer on odd passes.
 #[allow(dead_code)]
 struct ProgressiveResources {
@@ -886,15 +888,15 @@ impl CommandList {
 }
 
 /// A background blur's chain: the resolved frame (in place of the shadow's silhouette), two ping-pong
-/// textures, six box passes, and the quad that shows the last pass through the box.
+/// textures, two tent passes, and the quad that shows the last pass through the box.
 struct BackdropResources {
     _ping: wgpu::Texture,
     ping_view: wgpu::TextureView,
     _pong: wgpu::Texture,
     pong_view: wgpu::TextureView,
-    /// Six passes: inputs are frame → ping → pong → ping → pong → ping.
+    /// Two passes: inputs are frame → ping, outputs ping → pong.
     blur_binds: Vec<wgpu::BindGroup>,
-    /// The same six passes for the prefix-sum compute blur; a wide frost takes this path.
+    /// The same two passes for the prefix-sum compute blur; a wide frost takes this path.
     blur_compute_binds: Vec<wgpu::BindGroup>,
     /// Kept alive for the bind groups' uniform buffers.
     _blur_params: Vec<wgpu::Buffer>,
@@ -902,27 +904,13 @@ struct BackdropResources {
     draw_bind: wgpu::BindGroup,
 }
 
-/// Box radii for three passes approximating a Gaussian of `sigma` — the CPU's `fx::box_sizes`,
-/// replicated so both sides blur with the same widths.
-fn box_radii(sigma: f32) -> [u32; 3] {
-    if !(sigma.is_finite() && sigma > 0.3) {
-        return [0, 0, 0];
+/// The tent radius (device pixels) for a blur of `sigma`: `2 sigma`, clamped to what the compute
+/// shader's shared-memory scan holds. One pass per axis, exactly like `fx::tent_blur`.
+fn tent_radius(sigma: f32) -> u32 {
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return 0;
     }
-    let sigma = f64::from(sigma);
-    let n = 3.0;
-    let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
-    let mut wl = w_ideal.floor() as i64;
-    if wl % 2 == 0 {
-        wl -= 1;
-    }
-    let wu = wl + 2;
-    let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f64 - 4.0 * n * wl as f64 - 3.0 * n) / (-4.0 * wl as f64 - 4.0);
-    let m = m_ideal.round() as i64;
-    let r = |i: i64| -> u32 {
-        let w = if i < m { wl } else { wu };
-        ((w.max(1) - 1) / 2) as u32
-    };
-    [r(0), r(1), r(2)]
+    ((sigma * 2.0).round() as u32).min(MAX_BLUR_SIGMA as u32 * 2)
 }
 
 /// Wall-clock marks for one `render` call, printed when `MONET_PROFILE` is set.
@@ -1998,17 +1986,17 @@ impl Renderer {
             (None, None)
         };
 
-        let radii = box_radii(plan.sigma);
-        let mut blur_binds = Vec::with_capacity(6);
-        let mut blur_compute_binds = Vec::with_capacity(6);
-        let mut blur_params = Vec::with_capacity(6);
-        let inputs: [&wgpu::TextureView; 6] = [&silhouette_view, &ping_view, &pong_view, &ping_view, &pong_view, &ping_view];
-        let outputs: [&wgpu::TextureView; 6] = [&ping_view, &pong_view, &ping_view, &pong_view, &ping_view, &pong_view];
+        let radius = tent_radius(plan.sigma);
+        let mut blur_binds = Vec::with_capacity(2);
+        let mut blur_compute_binds = Vec::with_capacity(2);
+        let mut blur_params = Vec::with_capacity(2);
+        let inputs: [&wgpu::TextureView; 2] = [&silhouette_view, &ping_view];
+        let outputs: [&wgpu::TextureView; 2] = [&ping_view, &pong_view];
         for (i, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
             // The CPU inverts the silhouette's alpha before blurring it (`fx::invert_alpha`), so the
-            // first pass reads 255 - byte and the remaining five blur those bytes.
+            // first pass reads 255 - byte and the second blurs those bytes.
             let invert = i32::from(plan.inner && i == 0);
-            let params = [radii[i % 3] as i32, i32::from(i < 3), invert, 0];
+            let params = [radius as i32, i32::from(i == 0), invert, 0];
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("blur params"),
                 size: 16,
@@ -2176,8 +2164,8 @@ impl Renderer {
         (buffer, bind)
     }
 
-    /// A progressive blur's silhouette, shared ping and per-level blur targets. Each level gets
-    /// six box passes; even passes write the shared ping, odd passes its own layer of `levels`.
+    /// A progressive blur's silhouette, shared ping and per-level blur targets. Each level gets one
+    /// tent pass per axis; the first writes the shared ping, the second its own layer of `levels`.
     fn progressive_resources(&self, width: u32, height: u32, plan: &ProgressivePlan) -> Option<ProgressiveResources> {
         if plan.levels.is_empty() || plan.levels.len() > 8 {
             return None;
@@ -2228,13 +2216,13 @@ impl Renderer {
             })
             .collect();
         let mut blur_binds = Vec::with_capacity(plan.levels.len());
-        let mut blur_params = Vec::with_capacity(plan.levels.len() * 6);
-        for (level, sigma) in plan.levels.iter().enumerate() {
-            let radii = box_radii(*sigma);
-            let inputs: [&wgpu::TextureView; 6] = [&silhouette_view, &ping_view, &level_views[level], &ping_view, &level_views[level], &ping_view];
-            let mut binds = Vec::with_capacity(6);
+        let mut blur_params = Vec::with_capacity(plan.levels.len() * 2);
+        for sigma in plan.levels.iter() {
+            let radius = tent_radius(*sigma);
+            let inputs: [&wgpu::TextureView; 2] = [&silhouette_view, &ping_view];
+            let mut binds = Vec::with_capacity(2);
             for (i, input) in inputs.iter().enumerate() {
-                let params = [radii[i % 3] as i32, i32::from(i < 3), 0, 0];
+                let params = [radius as i32, i32::from(i == 0), 0, 0];
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("progressive blur params"),
                     size: 16,
@@ -2306,7 +2294,8 @@ impl Renderer {
         })
     }
 
-    /// The blur chain for one background blur: the resolved frame as the source, then six box passes.
+    /// The blur chain for one background blur: the resolved frame as the source, then one tent pass
+    /// per axis.
     fn backdrop_resources(&self, width: u32, height: u32, sigma: f32, source: &wgpu::TextureView) -> Option<BackdropResources> {
         use wgpu::TextureUsages as U;
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
@@ -2327,14 +2316,14 @@ impl Renderer {
         let pong = texture("backdrop-pong");
         let pong_view = pong.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let radii = box_radii(sigma);
-        let mut blur_binds = Vec::with_capacity(6);
-        let mut blur_compute_binds = Vec::with_capacity(6);
-        let mut blur_params = Vec::with_capacity(6);
-        let inputs: [&wgpu::TextureView; 6] = [source, &ping_view, &pong_view, &ping_view, &pong_view, &ping_view];
-        let outputs: [&wgpu::TextureView; 6] = [&ping_view, &pong_view, &ping_view, &pong_view, &ping_view, &pong_view];
+        let radius = tent_radius(sigma);
+        let mut blur_binds = Vec::with_capacity(2);
+        let mut blur_compute_binds = Vec::with_capacity(2);
+        let mut blur_params = Vec::with_capacity(2);
+        let inputs: [&wgpu::TextureView; 2] = [source, &ping_view];
+        let outputs: [&wgpu::TextureView; 2] = [&ping_view, &pong_view];
         for (i, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
-            let params = [radii[i % 3] as i32, i32::from(i < 3), 0, 0];
+            let params = [radius as i32, i32::from(i == 0), 0, 0];
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("backdrop blur params"),
                 size: 16,
@@ -3109,7 +3098,7 @@ impl Renderer {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         profile.mark("resources");
 
-        // Shadows first: each silhouette into its own target, then six box passes (the CPU's blur).
+        // Shadows first: each silhouette into its own target, then one tent pass per axis (the CPU's blur).
         if let Some((_, bind_shadow)) = shadow_bind.as_ref() {
             for (plan, res) in shadow_plans.iter().zip(&shadow_resources) {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3163,10 +3152,10 @@ impl Renderer {
                 // A short kernel is cheaper in the fragment loop: the compute pass pays a dispatch
                 // and a shared-memory scan whatever the radius.
                 let compute = plan.sigma > 24.0;
-                for k in 0..blur_passes.min(6) {
+                for k in 0..blur_passes.min(2) {
                     if compute {
                         let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
-                        let (gx, gy) = if k < 3 { (tw.div_ceil(256), th) } else { (th.div_ceil(256), tw) };
+                        let (gx, gy) = if k == 0 { (tw.div_ceil(256), th) } else { (th.div_ceil(256), tw) };
                         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shadow blur"), timestamp_writes: None });
                         pass.set_pipeline(&self.blur_compute);
                         pass.set_bind_group(0, blur_bind, &[]);
@@ -3193,7 +3182,7 @@ impl Renderer {
                     }
                 }
             }
-            // Progressive silhouettes: one per node, then each level's six box passes. Every even
+            // Progressive silhouettes: one per node, then each level's two tent passes. The first
             // pass writes the shared ping; every odd pass writes that level's layer.
             for (plan, res) in progressive_plans.iter().zip(&progressive_resources) {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3380,7 +3369,7 @@ impl Renderer {
                     for k in 0..res.blur_binds.len() {
                         if compute {
                             let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
-                            let (gx, gy) = if k < 3 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
+                            let (gx, gy) = if k == 0 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
                             let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass frost"), timestamp_writes: None });
                             blur_pass.set_pipeline(&self.blur_compute);
                             blur_pass.set_bind_group(0, blur_bind, &[]);
@@ -3444,7 +3433,7 @@ impl Renderer {
                         for k in 0..res.blur_binds.len() {
                             if compute {
                                 let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
-                                let (gx, gy) = if k < 3 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
+                                let (gx, gy) = if k == 0 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
                                 let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("backdrop blur"), timestamp_writes: None });
                                 blur_pass.set_pipeline(&self.blur_compute);
                                 blur_pass.set_bind_group(0, blur_bind, &[]);
@@ -3754,7 +3743,7 @@ pub fn affine_of(m: [f32; 6]) -> Affine {
 
 #[cfg(test)]
 mod tests {
-    use super::{box_radii, group_target_rect};
+    use super::{group_target_rect, tent_radius};
 
     #[test]
     fn group_bounds_snap_to_whole_pixels_and_clamp_to_the_frame() {
@@ -3770,17 +3759,16 @@ mod tests {
     }
 
     #[test]
-    fn small_sigmas_mean_no_blur() {
-        assert_eq!(box_radii(0.0), [0, 0, 0]);
-        assert_eq!(box_radii(0.3), [0, 0, 0]);
-    }
-
-    #[test]
-    fn the_three_box_widths_follow_the_cpu_approximation() {
-        // The same arithmetic as `figcraft_render::fx::box_sizes`, checked independently here so a
-        // change on either side breaks the parity test.
-        assert_eq!(box_radii(1.0), [0, 0, 1]);
-        assert_eq!(box_radii(5.0), [4, 4, 5]);
-        assert_eq!(box_radii(10.0), [9, 9, 10]);
+    fn a_sigma_becomes_a_tent_radius_of_twice_itself() {
+        // The same rule as `fx::tent_blur`: the kernel's half width is `2 sigma`, rounded.
+        assert_eq!(tent_radius(0.0), 0);
+        assert_eq!(tent_radius(-3.0), 0);
+        assert_eq!(tent_radius(f32::NAN), 0);
+        assert_eq!(tent_radius(1.0), 2);
+        assert_eq!(tent_radius(5.0), 10);
+        assert_eq!(tent_radius(5.2), 10);
+        assert_eq!(tent_radius(10.0), 20);
+        // Wider than the compute shader's scan holds: clamped, and such frames never reach here.
+        assert_eq!(tent_radius(1_000.0), 256);
     }
 }

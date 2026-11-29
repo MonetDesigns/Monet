@@ -1,12 +1,14 @@
-// Monet — one separable box-blur pass, matching `figcraft_render::fx::box_blur_row` byte for byte.
+// Monet — one separable tent-blur pass, matching `figcraft_render::fx::tent_blur` byte for byte.
 //
-// The CPU blurs a premultiplied RGBA8 pixmap with three box passes along the rows, transposes it and
-// does three more down the columns. Each pass sums the window (zero outside the pixmap), divides
-// with a floor and writes the byte back. This pass reproduces that on integer bytes, so a shadow's
-// silhouette blurred here is the same image the CPU's blur produces.
+// Figma's blur is not a Gaussian: the kernel is `max(0, 1 - |h|)` — a tent — with the document's
+// `sigma` defining its half width as `2 sigma`. The CPU runs one tent convolution per axis with
+// integer weights `r + 1 - |i|` and divisor `(r + 1)^2`; this pass is that convolution on one axis.
+//
+// A short radius (sigma at most 24) takes this fragment loop. Longer ones take `blur_compute.wgsl`,
+// whose prefix sums give the same bytes in constant time per pixel.
 
 struct Params {
-  // Window radius in pixels; 0 copies the source.
+  // Tent half width in pixels (`2 sigma`); 0 copies the source.
   radius: i32,
   // 1 = along x (rows), 0 = along y (columns).
   horizontal: i32,
@@ -56,11 +58,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
       continue;
     }
     let v = textureLoad(src, q, 0);
-    sum = sum + vec4<u32>(byte_of(v.r, invert), byte_of(v.g, invert), byte_of(v.b, invert), byte_of(v.a, invert));
+    let w = u32(r + 1 - abs(i));
+    sum = sum + w * vec4<u32>(byte_of(v.r, invert), byte_of(v.g, invert), byte_of(v.b, invert), byte_of(v.a, invert));
   }
-  let window = 2u * u32(max(r, 0)) + 1u;
+  let width = u32(r) + 1u;
   // The CPU sums bytes and divides with integer truncation, then writes the byte. Dividing in
-  // floating point first rounds `[0,0,2]` / 3 up to one byte where the CPU writes zero.
-  let avg = sum / window;
+  // floating point first rounds `[0,0,2]` / 4 up to one byte where the CPU writes zero.
+  let avg = sum / (width * width);
   return vec4<f32>(f32(avg.x), f32(avg.y), f32(avg.z), f32(avg.w)) / 255.0;
 }
