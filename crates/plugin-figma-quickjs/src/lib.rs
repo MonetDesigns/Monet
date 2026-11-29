@@ -31,6 +31,10 @@ const PRELUDE: &str = include_str!("prelude.js");
 
 type Shared = Rc<RefCell<Session>>;
 
+fn props_bytes(props: &Map<String, Value>) -> usize {
+    props.iter().map(|(key, value)| key.len() + value.to_string().len()).sum()
+}
+
 /// State shared between the bridge functions and the invocation that is running them.
 struct Session {
     host: Box<dyn Host>,
@@ -41,6 +45,8 @@ struct Session {
     /// Property writes not yet flushed, per node: `node.x = 1; node.name = "a"` becomes one
     /// `node.set` when the callback ends or the script reads that node again.
     pending: BTreeMap<u64, Map<String, Value>>,
+    /// Approximate heap held by `pending`; the QuickJS memory cap only covers the JS heap.
+    pending_bytes: usize,
     output: Option<Value>,
 }
 
@@ -50,6 +56,7 @@ impl Session {
         self.logs.clear();
         self.log_bytes = 0;
         self.pending.clear();
+        self.pending_bytes = 0;
         self.output = None;
     }
 
@@ -70,6 +77,7 @@ impl Session {
         let Some(props) = self.pending.remove(&id) else {
             return Ok(());
         };
+        self.pending_bytes = self.pending_bytes.saturating_sub(props_bytes(&props));
         if props.is_empty() {
             return Ok(());
         }
@@ -148,6 +156,7 @@ impl QuickJs {
             logs: Vec::new(),
             log_bytes: 0,
             pending: BTreeMap::new(),
+            pending_bytes: 0,
             output: None,
         }));
         context.with(|ctx| install(&ctx, &state, script.ui.as_deref()))?;
@@ -307,12 +316,20 @@ fn check_size(ctx: &Ctx<'_>, limits: &Limits, text: &str) -> rquickjs::Result<()
 
 fn bridge_get(ctx: &Ctx<'_>, state: Shared, id_text: &str, prop: &str) -> rquickjs::Result<String> {
     let id = node_id(id_text).map_err(|error| throw(ctx, error.to_string()))?;
-    let key = props::engine_key(prop).ok_or_else(|| throw(ctx, format!("`{prop}` isn't supported yet")))?;
+    // `engine_key` rejects reads of read-only fields by design; `read_key` knows the few
+    // read-only fields that still live under an engine key (`type`), while writes stay guarded.
+    let key = props::read_key(prop).ok_or_else(|| throw(ctx, format!("`{prop}` isn't supported yet")))?;
+    let def = props::by_figma(prop);
     let mut session = session(ctx, &state)?;
     session.flush(id).map_err(|error| throw(ctx, error))?;
     let call = ops::get(id, Some(&[key])).map_err(|error| throw(ctx, error.to_string()))?;
     let value = session.call_host(call.command, &call.params).map_err(|error| throw(ctx, error))?;
-    let value = value.get(key).cloned().unwrap_or(Value::Null);
+    let mut value = value.get(key).cloned().unwrap_or(Value::Null);
+    if def.is_some_and(|def| def.kind == Kind::Enum)
+        && let Some(figma) = props::enum_to_figma(prop, &value)
+    {
+        value = figma;
+    }
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".into());
     check_size(ctx, &session.limits, &text)?;
     Ok(text)
@@ -337,7 +354,21 @@ fn bridge_set(ctx: &Ctx<'_>, state: Shared, id_text: &str, prop: &str, json: &st
     let mut session = session(ctx, &state)?;
     check_size(ctx, &session.limits, json)?;
     session.tick().map_err(|error| throw(ctx, error))?;
-    session.pending.entry(id).or_default().insert(key.to_string(), value);
+    let (before, after) = {
+        let entry = session.pending.entry(id).or_default();
+        // Account only the replaced property, not the whole node: a large unchanged `name`
+        // must not be reserialized on every `x = ...`.
+        let before = entry.get(key).map(|value| key.len() + value.to_string().len()).unwrap_or(0);
+        let after = key.len() + value.to_string().len();
+        entry.insert(key.to_string(), value);
+        (before, after)
+    };
+    session.pending_bytes = session.pending_bytes.saturating_sub(before).saturating_add(after);
+    // `pending` values live on the Rust heap, outside `set_memory_limit`. Flush them into
+    // engine commands once their aggregate exceeds the per-message cap.
+    if session.pending_bytes > session.limits.max_message {
+        session.flush_all().map_err(|error| throw(ctx, error))?;
+    }
     Ok(())
 }
 
@@ -384,7 +415,9 @@ fn bridge_remove(ctx: &Ctx<'_>, state: Shared, id_text: &str) -> rquickjs::Resul
     let id = node_id(id_text).map_err(|error| throw(ctx, error.to_string()))?;
     let call = ops::remove(id).map_err(|error| throw(ctx, error.to_string()))?;
     let mut session = session(ctx, &state)?;
-    session.pending.remove(&id);
+    if let Some(props) = session.pending.remove(&id) {
+        session.pending_bytes = session.pending_bytes.saturating_sub(props_bytes(&props));
+    }
     session.call_host(call.command, &call.params).map(|_| ()).map_err(|error| throw(ctx, error))
 }
 
@@ -699,6 +732,19 @@ mod tests {
         assert_eq!(state.notified, vec!["hello Card".to_string()]);
         assert_eq!(state.calls.iter().filter(|call| call.starts_with("node.set")).count(), 1);
         assert_eq!(state.nodes[&5]["x"], json!(40));
+    }
+
+    #[test]
+    fn read_only_type_and_enum_reads_come_back_in_figma_spelling() {
+        let source = r#"
+            const node = figma.currentPage.selection[0];
+            const type = node.type;
+            node.layoutMode = 'HORIZONTAL';
+            console.log(type + ' ' + node.layoutMode);
+            figma.closePlugin('ok');
+        "#;
+        let (_plugin, _state, result) = run(source, MapHost::new());
+        assert_eq!(result.unwrap().logs[0], "FRAME HORIZONTAL");
     }
 
     #[test]
