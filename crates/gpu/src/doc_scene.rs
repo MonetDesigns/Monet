@@ -223,7 +223,7 @@ fn collect_effects(n: &Node) -> NodeEffects<'_> {
 
 /// Narrow `clip` by this node's clip, or record why that clip cannot be expressed. A rotated or
 /// rounded-against-another clip is left unapplied and reported, so the frame falls back to the CPU.
-fn resolve_clip(doc: &Document, n: &Node, m: Affine, w: f64, h: f64, clip: Clip, scene: &mut Scene) -> Clip {
+fn resolve_clip(n: &Node, m: Affine, w: f64, h: f64, clip: Clip, scene: &mut Scene) -> Clip {
     if !n.clip {
         return clip;
     }
@@ -242,21 +242,17 @@ fn resolve_clip(doc: &Document, n: &Node, m: Affine, w: f64, h: f64, clip: Clip,
     let radii = n.corners.radii;
     if !radii.iter().any(|r| *r > 0.0) {
         if clip.has_radii() {
-            scene.unsupported("rounded-clip-intersection", format!("`{}` adds a rectangular clip under a rounded one", n.name));
-            return clip;
+            // A plain child clip under a rounded ancestor is a rectangle cut out of a rounded
+            // rectangle. The exact result is still one rounded rectangle (a corner keeps its
+            // radius only when the child contains that whole corner square), so no second clip
+            // texture is needed.
+            return clip.intersect_rounded(rect);
         }
         return clip.intersect(rect);
     }
-    // A rounded rect can only be intersected with nothing: an outer clip or a nested clip would
-    // produce a shape no single rounded rect describes.
-    if !clip.is_none() || clip.has_radii() {
-        scene.unsupported("rounded-clip-intersection", format!("`{}` clips with rounded corners under another clip", n.name));
-        return clip;
-    }
-    if subtree_traits(doc, n.id, false).visible_effect {
-        scene.unsupported("rounded-clip-effect", format!("`{}` clips rounded content with a visible effect", n.name));
-        return clip;
-    }
+    // A rounded rect can only be intersected with one plain rectangle exactly. Two rounded clips
+    // collapse only when one lies wholly inside the other's straight-edge interior (a toggle pill
+    // inside its rounded track); a partial overlap would need a real clip stack.
     let (m00, m11) = (m.as_coeffs()[0], m.as_coeffs()[3]);
     let sx = (m00 * m00 + m.as_coeffs()[1] * m.as_coeffs()[1]).sqrt();
     let sy = (m.as_coeffs()[2] * m.as_coeffs()[2] + m11 * m11).sqrt();
@@ -280,7 +276,21 @@ fn resolve_clip(doc: &Document, n: &Node, m: Affine, w: f64, h: f64, clip: Clip,
         radii[order[3]],
     ];
     let limit = 0.5 * rect[2].min(rect[3]);
-    Clip::rounded(rect, radii.map(|r| (r as f32 * sx as f32).clamp(0.0, limit)))
+    let rounded = Clip::rounded(rect, radii.map(|r| (r as f32 * sx as f32).clamp(0.0, limit)));
+    if clip.is_none() {
+        return rounded;
+    }
+    if clip.has_radii() {
+        if clip.contains_clip(rounded) {
+            return rounded;
+        }
+        if rounded.contains_clip(clip) {
+            return clip;
+        }
+        scene.unsupported("rounded-clip-intersection", format!("`{}` clips with rounded corners under another rounded clip", n.name));
+        return clip;
+    }
+    rounded.intersect_rounded(clip.0)
 }
 
 /// Whether any mask run sits inside these items (including nested groups). The renderer prepares
@@ -316,7 +326,8 @@ fn emit_group_layer(doc: &Document, n: &Node, view_xf: Affine, scale: f64, inner
         }
         group.merge_adjacent_plain_rectangles();
         if group.is_supported() && !items_contain_mask(&group.items) {
-            scene.push_group(GroupNode { items: group.items, opacity: n.opacity.clamp(0.0, 1.0), blend: n.blend });
+            let bounds = crate::scene::items_bounds(&group.items).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            scene.push_group(GroupNode { items: group.items, opacity: n.opacity.clamp(0.0, 1.0), blend: n.blend, bounds });
             return;
         }
         if group.is_supported() {
@@ -478,7 +489,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     let sized = w > 0.0 && h > 0.0;
 
     // A clipping node narrows what it and everything under it may paint.
-    let inner = resolve_clip(doc, n, m, w, h, clip, scene);
+    let inner = resolve_clip(n, m, w, h, clip, scene);
 
     // Group opacity or a non-normal blend becomes an isolated layer. Children draw transparent,
     // then one composite applies the group alpha and blend mode exactly once.
@@ -1295,7 +1306,7 @@ fn walk_list(
                 figcraft_doc::MaskType::Luminance => crate::scene::MaskKind::Luminance,
                 _ => crate::scene::MaskKind::Alpha,
             };
-            scene.push_mask(crate::scene::MaskNode { content: content.items, mask: mask_scene.items, kind });
+            scene.push_mask(crate::scene::MaskNode { content: content.items, mask: mask_scene.items, kind, aa: crate::scene::MaskAa::Aaa });
         } else {
             scene.absorb_unsupported(mask_scene.unsupported_features());
             scene.absorb_unsupported(content.unsupported_features());
@@ -1681,25 +1692,29 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_clip_under_a_rounded_one_falls_back() {
+    fn a_nested_clip_under_a_rounded_one_keeps_the_exact_corner_set() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let outer = doc.create(page, NodeKind::Frame, "Outer", 20.0, 20.0, 60.0, 40.0).expect("outer");
-        let inner = doc.create(outer, NodeKind::Frame, "Inner", 0.0, 0.0, 30.0, 20.0).expect("inner");
-        let leaf = doc.create(inner, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 10.0, 10.0).expect("leaf");
+        let inner = doc.create(outer, NodeKind::Frame, "Inner", 0.0, 0.0, 40.0, 30.0).expect("inner");
+        let leaf = doc.create(inner, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 40.0, 30.0).expect("leaf");
         if let Ok(n) = doc.get_mut(outer) {
             n.clip = true;
             n.corners.radii = [12.0; 4];
+            n.fills.clear();
         }
         if let Ok(n) = doc.get_mut(inner) {
             n.clip = true;
+            n.fills.clear();
         }
         if let Ok(n) = doc.get_mut(leaf) {
             n.fills = vec![DocPaint::solid(Color::new(0.2, 0.5, 0.8, 1.0))];
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported());
-        assert!(scene.unsupported_features().iter().any(|u| u.feature == "rounded-clip-intersection"));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let shape = scene.shapes().next().expect("the leaf shape");
+        assert_eq!(shape.clip.0, [20.0, 20.0, 40.0, 30.0], "the inner clip intersects the outer one");
+        assert_eq!(shape.clip.1, [12.0, 0.0, 0.0, 0.0], "only the top-left corner still contains its whole arc square");
     }
 
     #[test]

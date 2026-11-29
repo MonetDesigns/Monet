@@ -126,8 +126,9 @@ impl Clip {
     }
 
     /// The intersection of this clip and `rect` (`[x, y, w, h]`, device pixels). A rounded clip
-    /// cannot be intersected with another rectangle exactly, so callers reject that combination
-    /// before asking; the result here is always a plain rectangle.
+    /// cannot be intersected with another rectangle by only moving its bounds, so callers that
+    /// keep a rounded clip use [`Clip::intersect_rounded`] instead; this method is the plain-rect
+    /// fast path and always returns square corners.
     pub fn intersect(self, rect: [f32; 4]) -> Self {
         if rect[2] <= 0.0 || rect[3] <= 0.0 {
             // An empty rectangle clips everything away; a zero-width clip still discards every
@@ -142,6 +143,80 @@ impl Clip {
         let x1 = (self.0[0] + self.0[2]).min(rect[0] + rect[2]);
         let y1 = (self.0[1] + self.0[3]).min(rect[1] + rect[3]);
         if x1 <= x0 || y1 <= y0 { Self([x0, y0, 0.0, 0.0], [0.0; 4]) } else { Self([x0, y0, x1 - x0, y1 - y0], [0.0; 4]) }
+    }
+
+    /// The exact intersection of a rounded clip with an axis-aligned plain rectangle.
+    ///
+    /// A rounded rectangle cut by a rectangle is still a rounded rectangle: a corner keeps its
+    /// radius only when the cutter contains that corner's whole `r × r` square. If the cutter
+    /// crosses any part of the corner arc, the intersection's corner is square, so the radius
+    /// becomes zero. This is the one-rounded clip stack used by real documents; it avoids a second
+    /// clip texture while remaining pixel-exact for nested `clip: true` frames.
+    pub fn intersect_rounded(self, rect: [f32; 4]) -> Self {
+        if rect[2] <= 0.0 || rect[3] <= 0.0 {
+            return Self([rect[0], rect[1], 0.0, 0.0], [0.0; 4]);
+        }
+        if self.is_none() {
+            return Self(rect, [0.0; 4]);
+        }
+        if !self.has_radii() {
+            return self.intersect(rect);
+        }
+        let x0 = self.0[0].max(rect[0]);
+        let y0 = self.0[1].max(rect[1]);
+        let x1 = (self.0[0] + self.0[2]).min(rect[0] + rect[2]);
+        let y1 = (self.0[1] + self.0[3]).min(rect[1] + rect[3]);
+        if x1 <= x0 || y1 <= y0 {
+            return Self([x0, y0, 0.0, 0.0], [0.0; 4]);
+        }
+        let (left, top, right, bottom) = (self.0[0], self.0[1], self.0[0] + self.0[2], self.0[1] + self.0[3]);
+        let (cut_left, cut_top, cut_right, cut_bottom) = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]);
+        let r = self.1;
+        let contains = |cx0: f32, cy0: f32, cx1: f32, cy1: f32| {
+            cut_left <= cx0 && cut_top <= cy0 && cut_right >= cx1 && cut_bottom >= cy1
+        };
+        let mut radii = [0.0; 4];
+        if contains(left, top, left + r[0], top + r[0]) {
+            radii[0] = r[0];
+        }
+        if contains(right - r[1], top, right, top + r[1]) {
+            radii[1] = r[1];
+        }
+        if contains(right - r[2], bottom - r[2], right, bottom) {
+            radii[2] = r[2];
+        }
+        if contains(left, bottom - r[3], left + r[3], bottom) {
+            radii[3] = r[3];
+        }
+        let limit = 0.5 * (x1 - x0).min(y1 - y0);
+        let radii = radii.map(|radius| radius.clamp(0.0, limit));
+        Self([x0, y0, x1 - x0, y1 - y0], radii)
+    }
+
+    /// Whether `rect` lies wholly inside this rounded clip's straight-edge interior, so clipping
+    /// `rect` by this clip changes nothing. A rounded corner is excluded even if `rect` only
+    /// overlaps the corner square: the conservative interior is the rect shrunk by the largest
+    /// radius on each side. This is the common "capsule inside a rounded toggle" case.
+    pub fn contains_plain_rect(self, rect: [f32; 4]) -> bool {
+        if self.is_none() {
+            return true;
+        }
+        if rect[2] < 0.0 {
+            return false;
+        }
+        let (x0, y0, x1, y1) = (self.0[0], self.0[1], self.0[0] + self.0[2], self.0[1] + self.0[3]);
+        let left = self.1[0].max(self.1[3]);
+        let top = self.1[0].max(self.1[1]);
+        let right = self.1[1].max(self.1[2]);
+        let bottom = self.1[2].max(self.1[3]);
+        rect[0] >= x0 + left && rect[1] >= y0 + top && rect[0] + rect[2] <= x1 - right && rect[1] + rect[3] <= y1 - bottom
+    }
+
+    /// Whether the whole of `other` is already inside this clip. Used to collapse two rounded clips
+    /// only when one is strictly inside the other's straight-edge interior; partial overlaps still
+    /// need a real clip stack and are rejected by the caller.
+    pub fn contains_clip(self, other: Self) -> bool {
+        self.contains_plain_rect(other.0)
     }
 }
 
@@ -200,13 +275,7 @@ pub struct MeshNode {
 
 impl MeshNode {
     /// A flat-coloured mesh: the legacy path for solid fills, strokes and merged rectangles.
-    pub fn solid(
-        verts: std::sync::Arc<[[f32; 2]]>,
-        indices: std::sync::Arc<[u32]>,
-        color: Rgba,
-        opacity: f32,
-        clip: Clip,
-    ) -> Self {
+    pub fn solid(verts: std::sync::Arc<[[f32; 2]]>, indices: std::sync::Arc<[u32]>, color: Rgba, opacity: f32, clip: Clip) -> Self {
         Self { verts, indices, color, paint: None, local_verts: None, size: [0.0, 0.0], opacity, clip }
     }
 
@@ -360,12 +429,12 @@ pub struct TextureNode {
     pub fill: Rgba,
 }
 
-/// A group whose children are composited into an offscreen layer and then painted at `opacity`.
+/// A group whose children are composited into a bounded layer and then painted at `opacity`.
 ///
 /// This is the painter's-order escape hatch for a group that cannot be flattened onto one leaf:
-/// the children draw into a transparent full-frame layer, and one composite multiplies the layer
-/// alpha exactly once. The layer content must not read the backdrop (no background blur), because
-/// inside an isolated layer there is no document behind it.
+/// the children draw into a transparent target clipped to [`GroupNode::bounds`], and one composite
+/// multiplies the layer alpha exactly once at the group's Z position. The layer content must not
+/// read the backdrop (no background blur), because there is no document behind a group target.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupNode {
     pub items: Vec<Item>,
@@ -374,6 +443,9 @@ pub struct GroupNode {
     /// How the resolved layer composits over the frame. `Normal`/`PassThrough` is plain
     /// source-over; the other modes read the frame under the layer and blend in `blend.wgsl`.
     pub blend: BlendMode,
+    /// Device-pixel bounds of everything the group paints, including effect reach. The composite
+    /// target is clipped to this box; it is not a full-frame isolation layer.
+    pub bounds: [f32; 4],
 }
 
 /// One thing to draw, in painter's order: an SDF shape, a tessellated path, a shadow, a layer blur,
@@ -392,11 +464,115 @@ pub enum Item {
     Mask(MaskNode),
 }
 
+impl Item {
+    /// Device-pixel bounds this item can touch, including blur/shadow reach and clipped by its own
+    /// clip. `None` means the item is entirely clipped away. These bounds size a group's composite
+    /// target; a little extra is harmless, a missing pixel is not.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        match self {
+            Item::Shape(shape) => clipped(mapped_box(shape.mat, shape.size), shape.clip),
+            Item::Mesh(mesh) => clipped(mesh_box(mesh), mesh.clip),
+            Item::Shadow(shadow) => {
+                let mut b = mapped_box(shadow.mat, shadow.size);
+                b[0] += shadow.offset[0];
+                b[1] += shadow.offset[1];
+                inflate(b, shadow.sigma * 3.0 + 1.0).and_then(|b| clipped(b, shadow.clip))
+            }
+            Item::Blur(blur) => inflate(mapped_box(blur.mat, blur.size), blur.sigma * 3.0 + 1.0).and_then(|b| clipped(b, blur.clip)),
+            Item::ProgressiveBlur(blur) => {
+                inflate(mapped_box(blur.mat, blur.size), blur.s0.max(blur.s1) * 3.0 + 1.0).and_then(|b| clipped(b, blur.clip))
+            }
+            Item::Backdrop(backdrop) => clipped(mapped_box(backdrop.mat, backdrop.size), backdrop.clip),
+            Item::Noise(noise) => clipped(mapped_box(noise.mat, noise.size), noise.clip),
+            Item::Texture(texture) => clipped(mapped_box(texture.mat, texture.size), texture.clip),
+            Item::Group(group) => {
+                if group.bounds[2] <= 0.0 || group.bounds[3] <= 0.0 { None } else { Some(group.bounds) }
+            }
+            Item::Mask(mask) => union_optional(items_bounds(&mask.content), items_bounds(&mask.mask)),
+        }
+    }
+}
+
+/// The union of all items' bounds. An empty item list has no bounds.
+pub fn items_bounds(items: &[Item]) -> Option<[f32; 4]> {
+    items.iter().filter_map(Item::bounds).reduce(union)
+}
+
+fn mapped_box(mat: [f32; 6], size: [f32; 2]) -> [f32; 4] {
+    let corners = [[0.0, 0.0], [size[0], 0.0], [size[0], size[1],], [0.0, size[1]]];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for [x, y] in corners {
+        let px = mat[0] * x + mat[2] * y + mat[4];
+        let py = mat[1] * x + mat[3] * y + mat[5];
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px);
+        y1 = y1.max(py);
+    }
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+fn mesh_box(mesh: &MeshNode) -> [f32; 4] {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for [x, y] in mesh.verts.iter().copied() {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+fn inflate(b: [f32; 4], by: f32) -> Option<[f32; 4]> {
+    if b[2] <= 0.0 || b[3] <= 0.0 || !by.is_finite() {
+        return None;
+    }
+    Some([b[0] - by, b[1] - by, b[2] + 2.0 * by, b[3] + 2.0 * by])
+}
+
+fn clipped(b: [f32; 4], clip: Clip) -> Option<[f32; 4]> {
+    if clip.is_none() {
+        return if b[2] > 0.0 && b[3] > 0.0 { Some(b) } else { None };
+    }
+    if clip.0[2] <= 0.0 || clip.0[3] <= 0.0 {
+        return None;
+    }
+    let x0 = b[0].max(clip.0[0]);
+    let y0 = b[1].max(clip.0[1]);
+    let x1 = (b[0] + b[2]).min(clip.0[0] + clip.0[2]);
+    let y1 = (b[1] + b[3]).min(clip.0[1] + clip.0[3]);
+    if x1 <= x0 || y1 <= y0 { None } else { Some([x0, y0, x1 - x0, y1 - y0]) }
+}
+
+fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].min(b[0]);
+    let y0 = a[1].min(b[1]);
+    let x1 = (a[0] + a[2]).max(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).max(b[1] + b[3]);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+fn union_optional(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(union(a, b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 /// How a mask layer's pixels turn into coverage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaskKind {
     Alpha,
     Luminance,
+}
+
+/// AA policy for a mask run. `Aaa` keeps the rendered mask's fractional edge coverage; `Binary`
+/// snaps it at 0.5, matching a hard mask whose edge is a shape, not a soft alpha ramp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskAa {
+    Aaa,
+    Binary,
 }
 
 /// A mask run: the siblings after a mask node, clipped through the mask layer's alpha or
@@ -407,6 +583,7 @@ pub struct MaskNode {
     pub content: Vec<Item>,
     pub mask: Vec<Item>,
     pub kind: MaskKind,
+    pub aa: MaskAa,
 }
 
 /// The explicit painter's-order key. `order` is assigned once, in pre-order, and is never re-sorted:
@@ -453,6 +630,7 @@ pub struct CompositePlan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskPlan {
     pub kind: MaskKind,
+    pub aa: MaskAa,
     pub content: Vec<PaintNode>,
     pub mask: Vec<PaintNode>,
 }
@@ -480,24 +658,12 @@ impl PaintTreeBuilder {
                 match item {
                     Item::Group(group) => {
                         let children = self.build(&group.items, &[], child_depth);
-                        PaintNode {
-                            z,
-                            source,
-                            kind: PaintKind::Composite(CompositePlan {
-                                opacity: group.opacity,
-                                blend: group.blend,
-                                children,
-                            }),
-                        }
+                        PaintNode { z, source, kind: PaintKind::Composite(CompositePlan { opacity: group.opacity, blend: group.blend, children }) }
                     }
                     Item::Mask(mask) => {
                         let content = self.build(&mask.content, &[], child_depth);
                         let mask_items = self.build(&mask.mask, &[], child_depth);
-                        PaintNode {
-                            z,
-                            source,
-                            kind: PaintKind::Mask(MaskPlan { kind: mask.kind, content, mask: mask_items }),
-                        }
+                        PaintNode { z, source, kind: PaintKind::Mask(MaskPlan { kind: mask.kind, aa: mask.aa, content, mask: mask_items }) }
                     }
                     draw => PaintNode { z, source, kind: PaintKind::Draw(draw.clone()) },
                 }
@@ -511,16 +677,16 @@ fn items_from_paint_nodes(nodes: &[PaintNode]) -> Vec<Item> {
         .iter()
         .map(|node| match &node.kind {
             PaintKind::Draw(item) => item.clone(),
-            PaintKind::Composite(composite) => Item::Group(GroupNode {
-                items: items_from_paint_nodes(&composite.children),
-                opacity: composite.opacity,
-                blend: composite.blend,
-            }),
-            PaintKind::Mask(mask) => Item::Mask(MaskNode {
-                content: items_from_paint_nodes(&mask.content),
-                mask: items_from_paint_nodes(&mask.mask),
-                kind: mask.kind,
-            }),
+            PaintKind::Composite(composite) => {
+                Item::Group({
+                    let items = items_from_paint_nodes(&composite.children);
+                    let bounds = items_bounds(&items).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                    GroupNode { items, opacity: composite.opacity, blend: composite.blend, bounds }
+                })
+            }
+            PaintKind::Mask(mask) => {
+                Item::Mask(MaskNode { content: items_from_paint_nodes(&mask.content), mask: items_from_paint_nodes(&mask.mask), kind: mask.kind, aa: mask.aa })
+            }
         })
         .collect()
 }
@@ -602,16 +768,7 @@ impl Scene {
     }
 
     pub fn with_clear(width: u32, height: u32, clear: Rgba) -> Self {
-        Self {
-            width,
-            height,
-            clear,
-            items: Vec::new(),
-            item_nodes: Vec::new(),
-            current_node: None,
-            root: Vec::new(),
-            unsupported: Vec::new(),
-        }
+        Self { width, height, clear, items: Vec::new(), item_nodes: Vec::new(), current_node: None, root: Vec::new(), unsupported: Vec::new() }
     }
 
     /// Rebuild the explicit Z tree from `items`. The order is the document/layer-list order; no
@@ -1085,6 +1242,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rect_cut_out_of_a_rounded_clip_keeps_only_the_corners_whose_arc_square_fits() {
+        let rounded = Clip::rounded([0.0, 0.0, 100.0, 100.0], [20.0; 4]);
+        let cut = rounded.intersect_rounded([0.0, 0.0, 50.0, 100.0]);
+        assert_eq!(cut.0, [0.0, 0.0, 50.0, 100.0]);
+        assert_eq!(cut.1, [20.0, 0.0, 0.0, 20.0], "left corners keep their arcs; the right side is a straight cut");
+
+        let inside = rounded.intersect_rounded([10.0, 10.0, 20.0, 20.0]);
+        assert_eq!(inside.0, [10.0, 10.0, 20.0, 20.0]);
+        assert_eq!(inside.1, [0.0; 4], "a rectangle wholly inside the rounded shape is a plain rect");
+    }
+
+    #[test]
     fn similarities_are_told_apart_from_skews_and_squashes() {
         assert!(is_similarity(matrix(Affine::rotate(0.4) * Affine::scale(3.0))));
         assert!(!is_similarity(matrix(Affine::scale_non_uniform(2.0, 1.0))));
@@ -1121,10 +1290,12 @@ mod tests {
                     content: vec![Item::Shape(plain(30.0, 30.0, 10.0, 10.0, green.clone()))],
                     mask: vec![Item::Shape(plain(32.0, 32.0, 4.0, 4.0, green.clone()))],
                     kind: MaskKind::Alpha,
+                    aa: MaskAa::Aaa,
                 }),
             ],
             opacity: 0.5,
             blend: BlendMode::Multiply,
+            bounds: [20.0, 20.0, 20.0, 20.0],
         };
         s.push_group(group);
         s.rebuild_paint_tree();
@@ -1289,9 +1460,9 @@ mod tests {
     #[test]
     fn a_mask_inside_a_group_is_reported() {
         let mut mask_scene = Scene::new(20, 20);
-        mask_scene.push_mask(MaskNode { content: Vec::new(), mask: Vec::new(), kind: MaskKind::Alpha });
+        mask_scene.push_mask(MaskNode { content: Vec::new(), mask: Vec::new(), kind: MaskKind::Alpha, aa: MaskAa::Aaa });
         let mut s = Scene::new(20, 20);
-        s.push_group(GroupNode { items: mask_scene.items, opacity: 1.0, blend: BlendMode::Normal });
+        s.push_group(GroupNode { items: mask_scene.items, opacity: 1.0, blend: BlendMode::Normal, bounds: [0.0; 4] });
         assert!(s.has_mask_in_group(), "the renderer must reject a mask it would prepare too late");
     }
 }

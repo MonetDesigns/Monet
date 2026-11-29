@@ -44,5 +44,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let luma = dot(m.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     coverage = ceil(luma * 255.0) / 255.0;
   }
+  // Binary masks are a shape edge, not an alpha ramp: snap the rendered coverage at 0.5. AAA
+  // masks keep the fractional coverage (including 4× MSAA edge samples).
+  if (params.kind.y > 0.5) {
+    coverage = step(0.5, coverage);
+  }
   return c * coverage;
 }

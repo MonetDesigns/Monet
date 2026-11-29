@@ -180,13 +180,7 @@ struct GpuMeshPaint {
 
 impl GpuMeshPaint {
     fn zeroed() -> Self {
-        Self {
-            size: [0.0; 4],
-            p0: [0.0; 4],
-            p1: [0.0; 4],
-            stop_pos: [0.0; 8],
-            stop_col: [[0.0; 4]; 6],
-        }
+        Self { size: [0.0; 4], p0: [0.0; 4], p1: [0.0; 4], stop_pos: [0.0; 8], stop_col: [[0.0; 4]; 6] }
     }
 
     fn from_mesh(mesh: &MeshNode) -> Self {
@@ -403,6 +397,37 @@ struct GroupPlan {
     cmds: Vec<Cmd>,
     opacity: f32,
     blend: BlendMode,
+    bounds: [f32; 4],
+}
+
+impl GroupPlan {
+    /// Only flat draw batches can use a group-bounds target today. Effects, backdrop, masks and
+    /// nested groups still need the frame coordinate space until R3's tile executor moves every
+    /// pass to tile-local coordinates.
+    fn can_use_bounds(&self) -> bool {
+        !self.cmds.is_empty() && !needs_blend(self.blend) && self.cmds.iter().all(|cmd| matches!(cmd, Cmd::Shapes { .. } | Cmd::Mesh { .. }))
+    }
+}
+
+/// Snap a group's content bounds to whole target pixels and clamp it to the frame. `None` means
+/// the caller must keep the full-frame target (empty group, or bounds too large for the device).
+fn group_target_rect(bounds: [f32; 4], frame: (u32, u32), max_side: u32) -> Option<([f32; 4], u32, u32)> {
+    if !bounds.iter().all(|v| v.is_finite()) || bounds[2] <= 0.0 || bounds[3] <= 0.0 {
+        return None;
+    }
+    let x0 = bounds[0].max(0.0).floor();
+    let y0 = bounds[1].max(0.0).floor();
+    let x1 = (bounds[0] + bounds[2]).min(frame.0 as f32).ceil();
+    let y1 = (bounds[1] + bounds[3]).min(frame.1 as f32).ceil();
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let width = (x1 - x0) as u32;
+    let height = (y1 - y0) as u32;
+    if width == 0 || height == 0 || width > max_side || height > max_side {
+        return None;
+    }
+    Some(([x0, y0, width as f32, height as f32], width, height))
 }
 
 /// One mask run: the content layer's commands, the mask layer's commands, and how the mask's
@@ -411,6 +436,7 @@ struct MaskPlan {
     content: Vec<Cmd>,
     mask: Vec<Cmd>,
     kind: crate::scene::MaskKind,
+    aa: crate::scene::MaskAa,
 }
 
 /// Everything the frame needs while walking the item tree: GPU instances, mesh geometry, effect
@@ -633,7 +659,7 @@ impl CommandList {
                         cmds.push(Cmd::Shapes { first: batch as u32, count: (self.instances.len() - batch) as u32 });
                     }
                     let index = self.masks.len();
-                    self.masks.push(MaskPlan { content: Vec::new(), mask: Vec::new(), kind: mask.kind });
+                    self.masks.push(MaskPlan { content: Vec::new(), mask: Vec::new(), kind: mask.kind, aa: mask.aa });
                     let content = self.build(&mask.content);
                     let mask_cmds = self.build(&mask.mask);
                     self.masks[index].content = content;
@@ -647,7 +673,7 @@ impl CommandList {
                     }
                     let index = self.groups.len();
                     let opacity = group.opacity.clamp(0.0, 1.0);
-                    self.groups.push(GroupPlan { cmds: Vec::new(), opacity, blend: group.blend });
+                    self.groups.push(GroupPlan { cmds: Vec::new(), opacity, blend: group.blend, bounds: group.bounds });
                     let inner = self.build(&group.items);
                     self.groups[index].cmds = inner;
                     // The children's instances belong to the group layer only; the parent must not
@@ -773,6 +799,7 @@ pub struct Renderer {
     blend_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     globals: wgpu::Buffer,
+    globals_layout: wgpu::BindGroupLayout,
     bind_globals: wgpu::BindGroup,
     instances_layout: wgpu::BindGroupLayout,
     mesh_paints_layout: wgpu::BindGroupLayout,
@@ -1209,7 +1236,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
@@ -1550,6 +1577,7 @@ impl Renderer {
             blend_pipeline,
             sampler,
             globals,
+            globals_layout,
             bind_globals,
             instances_layout,
             mesh_paints_layout,
@@ -2048,16 +2076,33 @@ impl Renderer {
         Some(GroupTarget { msaa, msaa_view, resolve, view })
     }
 
-    /// The composite bind group for one resolved layer.
-    fn group_bind(&self, view: &wgpu::TextureView, opacity: f32) -> Option<wgpu::BindGroup> {
-        let opacity = opacity.clamp(0.0, 1.0);
+    /// The globals bind group for a group target: its size in pixels and the device-space origin
+    /// of the target's top-left pixel. Top-level frames use origin `(0, 0)`.
+    fn globals_bind(&self, width: f32, height: f32, origin: [f32; 2]) -> wgpu::BindGroup {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("group-opacity"),
+            label: Some("group-globals"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&[opacity, 0.0, 0.0, 0.0]));
+        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&[width, height, origin[0], origin[1]]));
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("group-globals"),
+            layout: &self.globals_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        })
+    }
+
+    /// The composite bind group for one resolved layer.
+    fn group_bind(&self, view: &wgpu::TextureView, opacity: f32, dest: [f32; 4]) -> Option<wgpu::BindGroup> {
+        let opacity = opacity.clamp(0.0, 1.0);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("group-opacity"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&[opacity, 0.0, 0.0, 0.0, dest[0], dest[1], dest[2], dest[3]]));
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("group-composite"),
             layout: &self.composite_layout,
@@ -2093,15 +2138,22 @@ impl Renderer {
     }
 
     /// The bind group that multiplies the content layer by the mask layer's coverage.
-    fn mask_bind(&self, content: &wgpu::TextureView, mask: &wgpu::TextureView, kind: crate::scene::MaskKind) -> Option<wgpu::BindGroup> {
+    fn mask_bind(
+        &self,
+        content: &wgpu::TextureView,
+        mask: &wgpu::TextureView,
+        kind: crate::scene::MaskKind,
+        aa: crate::scene::MaskAa,
+    ) -> Option<wgpu::BindGroup> {
         let kind = if kind == crate::scene::MaskKind::Luminance { 1.0f32 } else { 0.0 };
+        let binary = if aa == crate::scene::MaskAa::Binary { 1.0f32 } else { 0.0 };
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mask-kind"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&[kind, 0.0, 0.0, 0.0]));
+        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&[kind, binary, 0.0, 0.0]));
         Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mask-composite"),
             layout: &self.mask_layout,
@@ -2131,6 +2183,7 @@ impl Renderer {
         texture_binds: &[(wgpu::Buffer, wgpu::BindGroup)],
         groups: &[Option<GroupResources>],
         masks: &[Option<MaskResources>],
+        globals: &wgpu::BindGroup,
         bind: &wgpu::BindGroup,
         shadow_bind: Option<&wgpu::BindGroup>,
         mesh_paint_bind: &wgpu::BindGroup,
@@ -2155,7 +2208,7 @@ impl Renderer {
                 Cmd::Shapes { first, count } => {
                     if !bound_shapes {
                         pass.set_pipeline(&self.pipeline);
-                        pass.set_bind_group(0, &self.bind_globals, &[]);
+                        pass.set_bind_group(0, globals, &[]);
                         pass.set_bind_group(1, bind, &[]);
                         bound_shapes = true;
                         bound_mesh = false;
@@ -2168,7 +2221,7 @@ impl Renderer {
                     };
                     if !bound_mesh {
                         pass.set_pipeline(&self.mesh_pipeline);
-                        pass.set_bind_group(0, &self.bind_globals, &[]);
+                        pass.set_bind_group(0, globals, &[]);
                         pass.set_bind_group(1, mesh_paint_bind, &[]);
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -2189,11 +2242,11 @@ impl Renderer {
                             continue;
                         };
                         pass.set_pipeline(&self.inner_pipeline);
-                        pass.set_bind_group(0, &self.bind_globals, &[]);
+                        pass.set_bind_group(0, globals, &[]);
                         pass.set_bind_group(1, inner_bind, &[]);
                     } else {
                         pass.set_pipeline(&self.shadow_pipeline);
-                        pass.set_bind_group(0, &self.bind_globals, &[]);
+                        pass.set_bind_group(0, globals, &[]);
                         pass.set_bind_group(1, &res.draw_bind, &[]);
                     }
                     pass.draw(0..3, 0..1);
@@ -2254,9 +2307,9 @@ impl Renderer {
                         continue;
                     };
                     pass.set_pipeline(&self.composite_pipeline);
-                    pass.set_bind_group(0, &self.bind_globals, &[]);
+                    pass.set_bind_group(0, globals, &[]);
                     pass.set_bind_group(1, bind, &[]);
-                    pass.draw(0..3, 0..1);
+                    pass.draw(0..6, 0..1);
                     bound_shapes = false;
                     bound_mesh = false;
                 }
@@ -2265,7 +2318,7 @@ impl Renderer {
                         continue;
                     };
                     pass.set_pipeline(&self.mask_pipeline);
-                    pass.set_bind_group(0, &self.bind_globals, &[]);
+                    pass.set_bind_group(0, globals, &[]);
                     pass.set_bind_group(1, &res.bind, &[]);
                     pass.draw(0..3, 0..1);
                     bound_shapes = false;
@@ -2417,9 +2470,7 @@ impl Renderer {
             masks,
         } = list;
 
-        let unsupported = |feature: &'static str, detail: String| {
-            RenderError::Unsupported(vec![crate::scene::Unsupported { feature, detail }])
-        };
+        let unsupported = |feature: &'static str, detail: String| RenderError::Unsupported(vec![crate::scene::Unsupported { feature, detail }]);
 
         // A mask inside a group layer would be prepared after the group is already drawn: the
         // group's mask bind is missing, `draw_group` skips it, and the frame silently loses that
@@ -2448,10 +2499,7 @@ impl Renderer {
         // 4K mask is two RGBA8 MSAA+resolve layers (~330 MiB); twenty shadows are multiple GiB.
         // Failing here lets the caller fall back to the CPU instead of hitting a device OOM.
         let layer_bytes = u64::from(w) * u64::from(h) * 4;
-        let layers = (groups.len() as u64) * 5
-            + (masks.len() as u64) * 10
-            + (shadow_plans.len() as u64) * 9
-            + (progressive_plans.len() as u64) * 13;
+        let layers = (groups.len() as u64) * 5 + (masks.len() as u64) * 10 + (shadow_plans.len() as u64) * 9 + (progressive_plans.len() as u64) * 13;
         let offscreen = layer_bytes.saturating_mul(layers);
         if offscreen > MAX_OFFSCREEN_BYTES {
             return Err(unsupported(
@@ -2736,14 +2784,24 @@ impl Renderer {
         let mut mask_resources: Vec<Option<MaskResources>> = (0..masks.len()).map(|_| None).collect();
         for index in (0..groups.len()).rev() {
             let plan = &groups[index];
-            let Some(layer_target) = self.group_target(w, h) else {
+            let bounds = if plan.can_use_bounds() {
+                group_target_rect(plan.bounds, (w, h), self.max_side)
+            } else {
+                None
+            };
+            let (target_w, target_h, dst, target_origin) = match bounds {
+                Some((dst, width, height)) => (width, height, dst, [dst[0], dst[1]]),
+                None => (w, h, [0.0, 0.0, w as f32, h as f32], [0.0, 0.0]),
+            };
+            let Some(layer_target) = self.group_target(target_w, target_h) else {
                 return Err(RenderError::Device("the group layer could not be created".into()));
             };
+            let group_globals = self.globals_bind(target_w as f32, target_h as f32, target_origin);
             let blend_mode = needs_blend(plan.blend);
             let composite_bind = if blend_mode {
                 None
             } else {
-                let Some(bind) = self.group_bind(&layer_target.view, plan.opacity) else {
+                let Some(bind) = self.group_bind(&layer_target.view, plan.opacity, dst) else {
                     return Err(RenderError::Device("the group composite bind group could not be created".into()));
                 };
                 Some(bind)
@@ -2773,6 +2831,7 @@ impl Renderer {
                 &texture_binds,
                 &group_resources,
                 &mask_resources,
+                &group_globals,
                 bind,
                 shadow_bind.as_ref().map(|(_, bind)| bind),
                 mesh_paint_bind,
@@ -2805,12 +2864,13 @@ impl Renderer {
                     &texture_binds,
                     &group_resources,
                     &mask_resources,
+                    &self.bind_globals,
                     bind,
                     shadow_bind.as_ref().map(|(_, bind)| bind),
                     mesh_paint_bind,
                 );
             }
-            let Some(bind) = self.mask_bind(&content_target.view, &mask_target.view, plan.kind) else {
+            let Some(bind) = self.mask_bind(&content_target.view, &mask_target.view, plan.kind, plan.aa) else {
                 return Err(RenderError::Device("the mask bind group could not be created".into()));
             };
             mask_resources[index] = Some(MaskResources { _content: content_target, _mask: mask_target, bind });
@@ -3041,7 +3101,7 @@ impl Renderer {
                             pass.set_pipeline(&self.composite_pipeline);
                             pass.set_bind_group(0, &self.bind_globals, &[]);
                             pass.set_bind_group(1, bind, &[]);
-                            pass.draw(0..3, 0..1);
+                            pass.draw(0..6, 0..1);
                         }
                         bound_shapes = false;
                         bound_mesh = false;
@@ -3137,7 +3197,20 @@ pub fn affine_of(m: [f32; 6]) -> Affine {
 
 #[cfg(test)]
 mod tests {
-    use super::box_radii;
+    use super::{box_radii, group_target_rect};
+
+    #[test]
+    fn group_bounds_snap_to_whole_pixels_and_clamp_to_the_frame() {
+        let (rect, w, h) = group_target_rect([10.3, 20.7, 100.2, 50.1], (200, 200), 4096).expect("bounded");
+        assert_eq!(rect, [10.0, 20.0, 101.0, 51.0]);
+        assert_eq!((w, h), (101, 51));
+
+        let (rect, w, h) = group_target_rect([-20.0, -10.0, 100.0, 100.0], (200, 200), 4096).expect("clamped");
+        assert_eq!(rect, [0.0, 0.0, 80.0, 90.0]);
+        assert_eq!((w, h), (80, 90));
+
+        assert!(group_target_rect([0.0, 0.0, 0.0, 10.0], (200, 200), 4096).is_none());
+    }
 
     #[test]
     fn small_sigmas_mean_no_blur() {

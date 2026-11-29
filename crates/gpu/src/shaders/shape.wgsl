@@ -79,7 +79,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut
   );
   var o: VsOut;
   // Device pixels (y down) → NDC (y up).
-  o.pos = vec4<f32>(d / globals.size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+  // Device pixels (y down) → target-local pixels → NDC (y up). `globals.pad` is the target's
+  // device-space origin, so the same instance coordinates work in a frame and in a group target.
+  let local = d - globals.pad;
+  o.pos = vec4<f32>(local / globals.size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
   o.local = l;
   o.idx = ii;
   return o;

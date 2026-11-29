@@ -37,8 +37,7 @@ fn every_real_document_reaches_the_scene_builder() {
     for path in files {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
         let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: read: {error}"));
-        let mut loaded = figcraft_format::load_bytes_with_versions(&bytes)
-            .unwrap_or_else(|error| panic!("{name}: decode: {error}"));
+        let mut loaded = figcraft_format::load_bytes_with_versions(&bytes).unwrap_or_else(|error| panic!("{name}: decode: {error}"));
         let doc = &mut loaded.doc;
         let page = doc.pages.first().copied().unwrap_or_else(|| panic!("{name}: no page"));
         let viewport = page_viewport(doc, page);
@@ -57,6 +56,11 @@ fn every_real_document_reaches_the_scene_builder() {
             scene.unsupported_features().len(),
             histogram
         );
+        if std::env::var_os("DUMP_UNSUPPORTED").is_some() {
+            for (index, unsupported) in scene.unsupported_features().iter().enumerate() {
+                println!("  [{index}] {}: {}", unsupported.feature, unsupported.detail);
+            }
+        }
         assert!(scene.width > 0 && scene.height > 0, "{name}: empty viewport");
     }
     println!("total unsupported entries: {total_unsupported}");

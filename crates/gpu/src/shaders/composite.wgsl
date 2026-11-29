@@ -1,8 +1,11 @@
 // Monet — composite one resolved group layer into its parent.
 //
-// The group's children were drawn into a transparent, full-frame layer. This full-screen triangle
-// samples that layer and multiplies all four premultiplied channels by the group's alpha; the pass
-// blend then stacks it in painter's order exactly once, which is the CPU's `save_layer` semantics.
+// The group's children were drawn into a transparent layer sized to the group's own bounds. This
+// quad covers exactly that destination rectangle in the parent; it multiplies all four premultiplied
+// channels by the group's alpha, and the pass blend stacks it in painter's order exactly once.
+//
+// `globals.pad` is the parent target's device-space origin, so the same shader works for the frame
+// (origin 0,0) and for a nested group target.
 
 struct Globals {
   size: vec2<f32>,
@@ -12,6 +15,8 @@ struct Globals {
 
 struct Params {
   opacity: vec4<f32>,
+  // Device-space destination [x, y, w, h] in the parent.
+  dest: vec4<f32>,
 };
 @group(1) @binding(0) var src: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -24,11 +29,16 @@ struct VsOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
-  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
-  let p = pts[vi];
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+  );
+  let c = corners[vi];
+  let d = params.dest.xy + c * params.dest.zw;
+  let local = d - globals.pad;
   var o: VsOut;
-  o.pos = vec4<f32>(p, 0.0, 1.0);
-  o.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+  o.pos = vec4<f32>(local / globals.size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+  o.uv = c;
   return o;
 }
 

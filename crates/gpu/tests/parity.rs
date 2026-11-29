@@ -355,6 +355,44 @@ fn a_rounded_clipping_frame_trims_its_child_on_both_sides() {
 }
 
 #[test]
+fn a_nested_rect_clip_under_a_rounded_one_matches_the_cpu() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let outer = doc.create(page, NodeKind::Frame, "Rounded outer", 20.0, 20.0, 60.0, 40.0).expect("outer");
+    let inner = doc.create(outer, NodeKind::Frame, "Rect inner", 0.0, 0.0, 30.0, 30.0).expect("inner");
+    if let Ok(n) = doc.get_mut(outer) {
+        n.clip = true;
+        n.corners.radii = [12.0; 4];
+        n.fills.clear();
+    }
+    if let Ok(n) = doc.get_mut(inner) {
+        n.clip = true;
+        n.fills.clear();
+    }
+    let child = rect(&mut doc, inner, "Leaf", 0.0, 0.0, 30.0, 30.0, 0.0, Paint::solid(Color::new(0.9, 0.8, 0.1, 1.0)));
+    let _ = child;
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+    let shape = scene.shapes().next().expect("the leaf shape");
+    assert_eq!(shape.clip.0, [20.0, 20.0, 30.0, 30.0]);
+    assert_eq!(shape.clip.1, [12.0, 0.0, 0.0, 0.0]);
+
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let report = compare(&cpu, &gpu, Tolerance::EDGE).expect("comparable buffers");
+    assert!(report.passes(Tolerance::EDGE), "{}", report.summary());
+    assert_eq!(pixel(&cpu, SIZE as usize, 21, 21).expect("in bounds")[3], 0, "cpu keeps the outer rounded corner");
+    assert_eq!(pixel(&gpu, SIZE as usize, 21, 21).expect("in bounds")[3], 0, "gpu keeps the outer rounded corner");
+    assert!(pixel(&cpu, SIZE as usize, 40, 40).expect("in bounds")[3] > 0, "the inside paints");
+    assert!(pixel(&gpu, SIZE as usize, 40, 40).expect("in bounds")[3] > 0, "the inside paints");
+}
+
+#[test]
 fn a_rounded_clip_trims_a_stroke_mesh() {
     let mut doc = Document::default();
     let page = doc.pages[0];

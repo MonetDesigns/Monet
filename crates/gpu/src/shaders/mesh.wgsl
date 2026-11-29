@@ -50,7 +50,7 @@ fn vs(
   @location(4) clip_radii: vec4<f32>,
 ) -> VsOut {
   var o: VsOut;
-  o.pos = vec4<f32>(p / globals.size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+  o.pos = vec4<f32>((p - globals.pad) / globals.size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
   o.local = local;
   o.paint = paint;
   o.clip = clip;
