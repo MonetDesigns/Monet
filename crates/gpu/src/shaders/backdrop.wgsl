@@ -133,7 +133,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     discard;
   }
 
-  let at = vec2<i32>(i32(floor(in.pos.x)), i32(floor(in.pos.y)));
+  // A blur past the scan's limit runs on a chain of halvings; `params.x` is how many device pixels
+  // one chain texel covers (1 on the frame-sized path, so this is `floor(pos)` unchanged). The chain
+  // is already blurred wider than a hundred texels, so the nearest texel is the whole story.
+  let at = vec2<i32>(floor(in.pos.xy * inst.params.x));
   let dims = vec2<i32>(textureDimensions(src, 0));
   if (at.x < 0 || at.y < 0 || at.x >= dims.x || at.y >= dims.y) {
     discard;

@@ -35,11 +35,6 @@ use crate::scene::{
 /// The deepest subtree walked; a document that nests deeper is a broken file and a fallback.
 const MAX_DEPTH: usize = 256;
 
-/// The largest blur sigma (device pixels) this GPU pipeline accepts. The box pass loops over a
-/// `2 * radius + 1` window, so an unbounded radius is hundreds of billions of texture reads at 4K;
-/// larger blurs stay on the CPU.
-const MAX_BLUR_SIGMA: f64 = 128.0;
-
 /// Build the frame of `page` as `view` shows it.
 pub fn build(doc: &Document, page: NodeId, view: &Viewport) -> Scene {
     let mut scene = Scene::new(view.width, view.height);

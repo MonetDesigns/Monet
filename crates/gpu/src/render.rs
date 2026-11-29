@@ -62,6 +62,7 @@ fn wgsl(name: &str) -> String {
         "composite.wgsl" => include_str!("shaders/composite.wgsl").to_string(),
         "mask.wgsl" => include_str!("shaders/mask.wgsl").to_string(),
         "blend.wgsl" => include_str!("shaders/blend.wgsl").to_string(),
+        "resample.wgsl" => include_str!("shaders/resample.wgsl").to_string(),
         other => panic!("no built-in WGSL named {other}"),
     }
 }
@@ -805,7 +806,12 @@ impl CommandList {
                         opacity: 1.0,
                     };
                     let first = self.instances.len() as u32;
-                    self.instances.push(GpuInstance::of(&caster));
+                    let mut inst = GpuInstance::of(&caster);
+                    // A backdrop's sampling pass reads the chain at one texel per `divisor` device
+                    // pixels. The box's shape fields (`params` holds a polygon's counts) are unused
+                    // for a rounded box, so the chain's step travels there.
+                    inst.params = [1.0 / backdrop_divisor(backdrop.sigma) as f32, 0.0, 0.0, 0.0];
+                    self.instances.push(inst);
                     batch = self.instances.len();
                     cmds.push(Cmd::Backdrop { first, sigma: backdrop.sigma });
                 }
@@ -904,6 +910,10 @@ impl CommandList {
 
 /// A background blur's chain: the resolved frame (in place of the shadow's silhouette), two ping-pong
 /// textures, two tent passes, and the quad that shows the last pass through the box.
+///
+/// A sigma past the scan's limit blurs a chain of halvings instead: `seeds` average the frame down to
+/// `chain`, and the tent runs there at `sigma / divisor`. The sampling passes divide their positions
+/// by the chain's step (`scale`) instead of reading a frame-sized copy.
 struct BackdropResources {
     _ping: wgpu::Texture,
     ping_view: wgpu::TextureView,
@@ -917,6 +927,33 @@ struct BackdropResources {
     _blur_params: Vec<wgpu::Buffer>,
     /// The final blurred texture, sampled at the node's box.
     draw_bind: wgpu::BindGroup,
+    /// The size the tent passes run at: the frame's, unless the blur is too wide for it.
+    chain: (u32, u32),
+    /// How many device pixels one chain texel covers: 1 on the frame-sized path.
+    scale: u32,
+    /// The sigma the tent actually blurs with: `sigma / divisor`, so every later step reads one
+    /// number instead of re-deriving the halvings.
+    chain_sigma: f32,
+    /// Halvings, in order, each a pass from the previous level (the first from the frame).
+    seeds: Vec<SeedPass>,
+}
+
+/// One resample pass: the target to draw into and the bind group that reads the level above it.
+struct SeedPass {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+}
+
+/// How far below frame resolution a blur of `sigma` must run: the smallest power of two that brings
+/// the sigma inside the shader's scan. A tent scales exactly with resolution, so a blur of `sigma`
+/// on a frame halved `k` times is the same kernel as a blur of `sigma / k` there.
+fn backdrop_divisor(sigma: f32) -> u32 {
+    let mut divisor = 1;
+    while sigma / divisor as f32 > MAX_BLUR_SIGMA && divisor < 4096 {
+        divisor *= 2;
+    }
+    divisor
 }
 
 /// The tent radius (device pixels) for a blur of `sigma`: `2 sigma`, clamped to what the compute
@@ -1044,7 +1081,13 @@ pub struct Renderer {
     composite_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     blend_pipeline: wgpu::RenderPipeline,
+    /// Copies a texture onto a whole single-sample target, filtered: the halvings that bring a blur
+    /// too wide for the scan down to a size the scan holds.
+    resample_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
+    /// Bilinear, clamped: a halving with it averages the 2x2 block under the texel, which is what a
+    /// mip step is. `sampler` is nearest on purpose, so the two cannot share.
+    linear_sampler: wgpu::Sampler,
     globals: wgpu::Buffer,
     globals_layout: wgpu::BindGroupLayout,
     bind_globals: wgpu::BindGroup,
@@ -1063,6 +1106,7 @@ pub struct Renderer {
     composite_layout: wgpu::BindGroupLayout,
     mask_layout: wgpu::BindGroupLayout,
     blend_layout: wgpu::BindGroupLayout,
+    resample_layout: wgpu::BindGroupLayout,
     instances: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     mesh_verts: Option<(wgpu::Buffer, u64)>,
     mesh_indices: Option<(wgpu::Buffer, u64)>,
@@ -1194,6 +1238,10 @@ impl Renderer {
         let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blend"),
             source: wgpu::ShaderSource::Wgsl(wgsl("blend.wgsl").into()),
+        });
+        let resample_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("figcraft-gpu-resample"),
+            source: wgpu::ShaderSource::Wgsl(wgsl("resample.wgsl").into()),
         });
         let blur_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blur-compute"),
@@ -1577,6 +1625,32 @@ impl Renderer {
             bind_group_layouts: &[Some(&globals_layout), Some(&composite_layout)],
             immediate_size: 0,
         });
+        let resample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("resample"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let resample_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("resample"),
+            bind_group_layouts: &[Some(&resample_layout)],
+            immediate_size: 0,
+        });
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mask"),
             entries: &[
@@ -1858,6 +1932,28 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let resample_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("resample"),
+            layout: Some(&resample_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &resample_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &resample_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(single_state(None))],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: None,
+            // The chain is single-sample: an MSAA target would average again on resolve.
+            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
         let mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mask"),
             layout: Some(&mask_pipeline_layout),
@@ -1910,6 +2006,15 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("resample"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
 
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
@@ -1941,7 +2046,9 @@ impl Renderer {
             composite_pipeline,
             mask_pipeline,
             blend_pipeline,
+            resample_pipeline,
             sampler,
+            linear_sampler,
             globals,
             globals_layout,
             bind_globals,
@@ -1959,6 +2066,7 @@ impl Renderer {
             composite_layout,
             mask_layout,
             blend_layout,
+            resample_layout,
             instances: None,
             mesh_verts: None,
             mesh_indices: None,
@@ -2327,14 +2435,13 @@ impl Renderer {
     }
 
     /// The blur chain for one background blur: the resolved frame as the source, then one tent pass
-    /// per axis.
+    /// per axis — at frame resolution, or on a chain of halvings when the sigma is past the scan.
     fn backdrop_resources(&self, width: u32, height: u32, sigma: f32, source: &wgpu::TextureView) -> Option<BackdropResources> {
         use wgpu::TextureUsages as U;
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let texture = |label: &str| {
+        let texture = |label: &str, (w, h): (u32, u32)| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -2343,16 +2450,58 @@ impl Renderer {
                 view_formats: &[],
             })
         };
-        let ping = texture("backdrop-ping");
+
+        // Halve until the tent fits the scan. A sigma of 0, or a frame already down to a pixel,
+        // stays where it is: the scan clamps the radius, and a kernel wider than a one-pixel chain
+        // is the same flat average either way.
+        let divisor = backdrop_divisor(sigma);
+        let halvings = divisor.trailing_zeros() as usize;
+        let mut levels = vec![(width, height)];
+        for _ in 0..halvings {
+            let (w, h) = *levels.last().expect("the frame is level zero");
+            if w <= 1 || h <= 1 {
+                break;
+            }
+            levels.push(((w / 2).max(1), (h / 2).max(1)));
+        }
+        // A halving is a true 2x2 box average. Beyond two of them the intermediate levels stop
+        // paying for themselves — the tent that follows is wider than a hundred texels either way —
+        // so the last step jumps straight from the quarter-resolution level to the chain. On a frame
+        // this large each skipped level is a full-width pass.
+        let chain = *levels.last().expect("the frame is level zero");
+        if levels.len() > 3 {
+            levels.truncate(3);
+            levels.push(chain);
+        }
+
+        let ping = texture("backdrop-ping", chain);
         let ping_view = ping.create_view(&wgpu::TextureViewDescriptor::default());
-        let pong = texture("backdrop-pong");
+        let pong = texture("backdrop-pong", chain);
         let pong_view = pong.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let radius = tent_radius(sigma);
+        // The halvings, each reading the level above it. The first reads the frame.
+        let mut seeds: Vec<SeedPass> = Vec::new();
+        for level in levels.iter().skip(1) {
+            let t = texture("backdrop-half", *level);
+            let view = t.create_view(&wgpu::TextureViewDescriptor::default());
+            let above = match seeds.last() {
+                Some(prev) => &prev.view,
+                None => source,
+            };
+            let bind = self.resample_bind(above);
+            seeds.push(SeedPass { _texture: t, view, bind });
+        }
+
+        // The tent reads the smallest level; with no halvings that is the frame itself.
+        let chain_source = match seeds.last() {
+            Some(seed) => &seed.view,
+            None => source,
+        };
+        let radius = tent_radius(sigma / divisor.max(1) as f32);
         let mut blur_binds = Vec::with_capacity(2);
         let mut blur_compute_binds = Vec::with_capacity(2);
         let mut blur_params = Vec::with_capacity(2);
-        let inputs: [&wgpu::TextureView; 2] = [source, &ping_view];
+        let inputs: [&wgpu::TextureView; 2] = [chain_source, &ping_view];
         let outputs: [&wgpu::TextureView; 2] = [&ping_view, &pong_view];
         for (i, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
             let params = [radius as i32, i32::from(i == 0), 0, 0];
@@ -2385,6 +2534,9 @@ impl Renderer {
             blur_params.push(buffer);
         }
 
+        // No resolve: the sampling pass divides its device position by the chain's step
+        // (`backdrop.wgsl`), and the glass reads the chain by uv, so neither needs a frame-sized
+        // copy. On a 3 Mpix frame that copy was the whole cost of a wide blur.
         let draw_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("backdrop draw"),
             layout: &self.backdrop_layout,
@@ -2399,11 +2551,84 @@ impl Renderer {
             blur_compute_binds,
             _blur_params: blur_params,
             draw_bind,
+            chain,
+            scale: divisor,
+            chain_sigma: sigma / divisor.max(1) as f32,
+            seeds,
         })
     }
 
+    /// One group for a resample pass: the level above, read through the bilinear sampler. The pass
+    /// covers the whole target, so the destination needs no uniform.
+    fn resample_bind(&self, source: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("resample"),
+            layout: &self.resample_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+            ],
+        })
+    }
+
+    /// Record a backdrop chain: the halvings, the tent on the last level, then the resample back to
+    /// the frame when the chain ran small. Both the backdrop and the glass frost go through here, so
+    /// they cannot disagree about which level the tent reads.
+    fn encode_backdrop_chain(&self, encoder: &mut wgpu::CommandEncoder, res: &BackdropResources, label: &str) {
+        for seed in &res.seeds {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &seed.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.resample_pipeline);
+            pass.set_bind_group(0, &seed.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        let (cw, ch) = res.chain;
+        let compute = res.chain_sigma > 24.0;
+        for k in 0..res.blur_binds.len() {
+            if compute {
+                let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
+                let (gx, gy) = if k == 0 { (cw.div_ceil(256), ch) } else { (ch.div_ceil(256), cw) };
+                let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+                blur_pass.set_pipeline(&self.blur_compute);
+                blur_pass.set_bind_group(0, blur_bind, &[]);
+                blur_pass.dispatch_workgroups(gx, gy, 1);
+            } else {
+                let Some(blur_bind) = res.blur_binds.get(k) else { break };
+                let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
+                let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                blur_pass.set_pipeline(&self.blur_pipeline);
+                blur_pass.set_bind_group(0, blur_bind, &[]);
+                blur_pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
     /// The uniform and bind group for one glass pane over an already-blurred backdrop.
-    fn glass_bind(&self, width: u32, height: u32, plan: &GlassNode, backdrop: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
+    fn glass_bind(&self, width: u32, height: u32, plan: &GlassNode, backdrop: &wgpu::TextureView, smooth: bool) -> (wgpu::Buffer, wgpu::BindGroup) {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("glass params"),
             size: 64,
@@ -2434,7 +2659,12 @@ impl Renderer {
             layout: &self.glass_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(backdrop) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                // A halved chain is upsampled bilinearly; the frame-sized one is sampled texel for
+                // texel, where nearest and linear agree.
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(if smooth { &self.linear_sampler } else { &self.sampler }),
+                },
                 wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
             ],
         });
@@ -3508,43 +3738,13 @@ impl Renderer {
                     let Some(plan) = plan else {
                         continue;
                     };
-                    let frost = if plan.frost_sigma > MAX_BLUR_SIGMA { 0.0 } else { plan.frost_sigma.max(0.1) };
+                    let frost = plan.frost_sigma.max(0.1);
                     let Some(res) = self.backdrop_resources(w, h, frost, &target.view) else {
                         continue;
                     };
                     drop(pass);
-                    let compute = frost > 24.0;
-                    for k in 0..res.blur_binds.len() {
-                        if compute {
-                            let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
-                            let (gx, gy) = if k == 0 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
-                            let mut blur_pass =
-                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass frost"), timestamp_writes: None });
-                            blur_pass.set_pipeline(&self.blur_compute);
-                            blur_pass.set_bind_group(0, blur_bind, &[]);
-                            blur_pass.dispatch_workgroups(gx, gy, 1);
-                        } else {
-                            let Some(blur_bind) = res.blur_binds.get(k) else { break };
-                            let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
-                            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("glass frost"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                                })],
-                                depth_stencil_attachment: None,
-                                timestamp_writes: None,
-                                occlusion_query_set: None,
-                                multiview_mask: None,
-                            });
-                            blur_pass.set_pipeline(&self.blur_pipeline);
-                            blur_pass.set_bind_group(0, blur_bind, &[]);
-                            blur_pass.draw(0..3, 0..1);
-                        }
-                    }
-                    let (glass_uniform, glass_draw) = self.glass_bind(w, h, &plan, &res.pong_view);
+                    self.encode_backdrop_chain(&mut encoder, &res, "glass frost");
+                    let (glass_uniform, glass_draw) = self.glass_bind(w, h, &plan, &res.pong_view, res.scale > 1);
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("frame (glass)"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3567,48 +3767,13 @@ impl Renderer {
                     continue;
                 }
                 if let Cmd::Backdrop { first, sigma } = *cmd {
-                    // A kernel wider than the shader's box-pass limit is culled: on a high zoom its
-                    // reach covers the viewport, where the backdrop is already visually uniform. The
-                    // bounded shadow path handles the same large sigma for layer blurs and shadows.
-                    if sigma > MAX_BLUR_SIGMA {
-                        continue;
-                    }
                     // The blur reads what has been drawn so far: close this segment (which resolves
                     // the MSAA target), blur the resolve into a backdrop chain, then resume the pass
-                    // over the same samples and show it through the box.
+                    // over the same samples and show it through the box. A sigma past the scan's
+                    // limit is not a special case here: the chain halves until the tent fits.
                     drop(pass);
                     if let Some(res) = self.backdrop_resources(w, h, sigma, &target.view) {
-                        let compute = sigma > 24.0;
-                        for k in 0..res.blur_binds.len() {
-                            if compute {
-                                let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
-                                let (gx, gy) = if k == 0 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
-                                let mut blur_pass =
-                                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("backdrop blur"), timestamp_writes: None });
-                                blur_pass.set_pipeline(&self.blur_compute);
-                                blur_pass.set_bind_group(0, blur_bind, &[]);
-                                blur_pass.dispatch_workgroups(gx, gy, 1);
-                            } else {
-                                let Some(blur_bind) = res.blur_binds.get(k) else { break };
-                                let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
-                                let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("backdrop blur"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    timestamp_writes: None,
-                                    occlusion_query_set: None,
-                                    multiview_mask: None,
-                                });
-                                blur_pass.set_pipeline(&self.blur_pipeline);
-                                blur_pass.set_bind_group(0, blur_bind, &[]);
-                                blur_pass.draw(0..3, 0..1);
-                            }
-                        }
+                        self.encode_backdrop_chain(&mut encoder, &res, "backdrop blur");
                         backdrops.push(res);
                     }
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3913,7 +4078,7 @@ pub fn affine_of(m: [f32; 6]) -> Affine {
 
 #[cfg(test)]
 mod tests {
-    use super::{group_target_rect, tent_radius};
+    use super::{backdrop_divisor, group_target_rect, tent_radius};
 
     #[test]
     fn group_bounds_snap_to_whole_pixels_and_clamp_to_the_frame() {
@@ -3940,5 +4105,20 @@ mod tests {
         assert_eq!(tent_radius(10.0), 20);
         // Wider than the compute shader's scan holds: clamped, and such frames never reach here.
         assert_eq!(tent_radius(1_000.0), 256);
+    }
+
+    #[test]
+    fn a_sigma_past_the_scan_halves_until_it_fits() {
+        // At or below the shader's limit the chain runs on the frame, so every existing frame keeps
+        // its exact path. Past it the divisor is the smallest power of two that fits.
+        assert_eq!(backdrop_divisor(0.0), 1);
+        assert_eq!(backdrop_divisor(f32::NAN), 1);
+        assert_eq!(backdrop_divisor(128.0), 1);
+        assert_eq!(backdrop_divisor(128.5), 2);
+        assert_eq!(backdrop_divisor(256.0), 2);
+        assert_eq!(backdrop_divisor(257.0), 4);
+        assert_eq!(backdrop_divisor(4_000.0), 32);
+        assert_eq!(backdrop_divisor(4_096.0), 32);
+        assert_eq!(backdrop_divisor(4_096.1), 64);
     }
 }

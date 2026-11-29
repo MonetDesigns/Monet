@@ -1337,9 +1337,95 @@ fn a_background_blur_matches_the_cpu_blur() {
     }
 }
 
-#[test]
-fn mono_noise_matches_the_cpu() {
+/// A frame with a red/blue seam and a fill-less card over it: a pure background-blur window.
+fn seam_document(radius: f64, width: f64, height: f64) -> (Document, NodeId) {
     let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let _red = rect(&mut doc, page, "Red", 0.0, 0.0, width / 2.0, height, 0.0, Paint::solid(Color::new(0.9, 0.2, 0.15, 1.0)));
+    let _blue = rect(&mut doc, page, "Blue", width / 2.0, 0.0, width / 2.0, height, 0.0, Paint::solid(Color::new(0.15, 0.3, 0.9, 1.0)));
+    let card = doc.create(page, NodeKind::Frame, "Window", width * 0.2, height * 0.2, width * 0.6, height * 0.6).expect("frame");
+    if let Ok(n) = doc.get_mut(card) {
+        n.corners.radii = [0.0; 4];
+        n.blend = BlendMode::PassThrough;
+        n.effects = vec![figcraft_doc::Effect { kind: figcraft_doc::EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(radius)), visible: true }];
+    }
+    (doc, page)
+}
+
+fn big_view(width: u32, height: u32) -> View {
+    View { origin: (0.0, 0.0), scale: 1.0, width, height }
+}
+
+fn big_viewport(width: u32, height: u32) -> Viewport {
+    Viewport { origin: (0.0, 0.0), scale: 1.0, width, height }
+}
+
+/// A blur past the scan's limit runs on a chain of halvings instead of disappearing. `radius 320`
+/// is sigma 160 — just past the limit — over a frame wide enough for the ramp to stay visible, so
+/// this pins the halved tent against the CPU's exact one.
+#[test]
+fn a_background_blur_past_the_scan_limit_matches_the_cpu() {
+    let (width, height) = (1200u32, 800u32);
+    let (doc, page) = seam_document(320.0, f64::from(width), f64::from(height));
+    let view = big_view(width, height);
+    let viewport = big_viewport(width, height);
+    let scene = doc_scene::build(&doc, page, &viewport);
+    assert!(scene.is_supported(), "a wide background blur must stay on the GPU path: {:?}", scene.unsupported_features());
+    assert_eq!(scene.backdrop_count(), 1);
+
+    let cpu = cpu_pixels_in(&doc, page, &view);
+    let Some(gpu) = gpu_pixels_in(&doc, page, &viewport) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tol = Tolerance { per_channel: 3, max_bad_ratio: 0.03 };
+    let report = compare_interiors(&cpu, &gpu, width as usize, height as usize, tol).expect("comparable");
+    eprintln!("sigma 160: {}", report.summary());
+    assert!(report.passes(tol), "{}", report.summary());
+
+    // The seam must be melted on both sides: at sigma 160 a pixel 20 px into the card sees both
+    // fields, and neither the red nor the blue may win it outright.
+    for (name, px) in [
+        ("CPU", pixel(&cpu, width as usize, width as usize / 2 + 20, height as usize / 2).expect("in bounds")),
+        ("GPU", pixel(&gpu, width as usize, width as usize / 2 + 20, height as usize / 2).expect("in bounds")),
+    ] {
+        assert!(px[0] > 40 && px[2] > 40, "{name} did not blend the seam at sigma 160: {px:?}");
+    }
+}
+
+/// Four thousand sigma: the chain halves five times and the frame collapses to a mean. The point is
+/// that the box paints at all — this used to be skipped, leaving the sharp seam in place.
+#[test]
+fn a_background_blur_far_past_the_scan_limit_still_paints() {
+    let (width, height) = (1200u32, 800u32);
+    let (doc, page) = seam_document(8000.0, f64::from(width), f64::from(height));
+    let view = big_view(width, height);
+    let viewport = big_viewport(width, height);
+    let scene = doc_scene::build(&doc, page, &viewport);
+    assert!(scene.is_supported(), "a huge background blur must stay on the GPU path: {:?}", scene.unsupported_features());
+    assert_eq!(scene.backdrop_count(), 1);
+
+    let cpu = cpu_pixels_in(&doc, page, &view);
+    let Some(gpu) = gpu_pixels_in(&doc, page, &viewport) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    // With a reach wider than the frame, the exact tent and the halved one agree on the mean, not
+    // on every texel: the chain samples the frame at one point per 32x32 block.
+    let tol = Tolerance { per_channel: 6, max_bad_ratio: 0.06 };
+    let report = compare_interiors(&cpu, &gpu, width as usize, height as usize, tol).expect("comparable");
+    eprintln!("sigma 4000: {}", report.summary());
+    assert!(report.passes(tol), "{}", report.summary());
+
+    let inside = pixel(&gpu, width as usize, width as usize / 2, height as usize / 2).expect("in bounds");
+    let outside = pixel(&gpu, width as usize, 40, 40).expect("in bounds");
+    assert!(inside[0] > 40 && inside[2] > 40, "the GPU left the seam sharp under the card: {inside:?}");
+    assert!(outside[0] > 150 && outside[2] < 90, "the GPU blurred the frame outside the card: {outside:?}");
+}
+
+#[test]
+fn mono_noise_matches_the_cpu() {    let mut doc = Document::default();
     let page = doc.pages[0];
     transparent_page(&mut doc, page);
     let mut paint = Paint::solid(Color::new(0.15, 0.65, 0.35, 1.0));
