@@ -31,5 +31,8 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 wgpu = { version = "30", optional = true }
 pollster = { version = "0.4", optional = true }
 
+[dev-dependencies]
+figcraft-format = { workspace = true }
+
 # The CPU renderer's pixels, for the parity tests that compare them with the GPU's — `figcraft-render`
 # is already a regular dependency, so the tests need no extra entry.

@@ -2526,6 +2526,7 @@ dependencies = [
  "bytemuck",
  "figcraft-color",
  "figcraft-doc",
+ "figcraft-format",
  "figcraft-geom",
  "figcraft-pathops",
  "figcraft-render",
