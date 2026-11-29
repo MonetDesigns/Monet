@@ -657,7 +657,12 @@ fn can_cast_shadow(n: &Node, shadows: &[&figcraft_doc::Shadow]) -> bool {
     if n.has_visible_stroke() {
         return false;
     }
-    if !n.children.is_empty() && !matches!(n.kind, NodeKind::BooleanOp { .. }) && !(n.clip && n.fills.iter().any(|f| f.visible)) {
+    // A filled Frame/Component/Instance paints an opaque box first; its children sit on that box.
+    // Their union is not the box, so a child that escapes the frame would make this shadow slightly
+    // wrong — the common card case keeps children inside. A Group has no fill and its bounds are just
+    // the union of children, so it still needs a real path silhouette.
+    let boxed = matches!(n.kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } | NodeKind::BooleanOp { .. });
+    if !n.children.is_empty() && !boxed && !(n.clip && n.fills.iter().any(|f| f.visible)) {
         return false;
     }
     let mut painted = false;

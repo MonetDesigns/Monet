@@ -605,6 +605,43 @@ fn a_drop_shadow_with_spread_matches_the_cpu_blur() {
 }
 
 #[test]
+fn a_filled_frame_with_children_casts_its_box_shadow() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let frame = doc.create(page, NodeKind::Frame, "Card", 40.0, 40.0, 110.0, 80.0).expect("frame");
+    if let Ok(n) = doc.get_mut(frame) {
+        n.fills = vec![Paint::solid(Color::new(0.97, 0.97, 0.97, 1.0))];
+        n.effects = vec![figcraft_doc::Effect {
+            kind: figcraft_doc::EffectKind::DropShadow(figcraft_doc::Shadow {
+                color: Color::new(0.0, 0.0, 0.0, 0.5),
+                offset: (4.0, 8.0),
+                radius: 10.0,
+                spread: 0.0,
+                blend: figcraft_color::BlendMode::Normal,
+                show_behind: false,
+            }),
+            visible: true,
+        }];
+    }
+    let child = doc.create(frame, NodeKind::Rectangle, "Inside", 20.0, 20.0, 50.0, 30.0).expect("child");
+    if let Ok(n) = doc.get_mut(child) {
+        n.fills = vec![Paint::solid(Color::new(0.2, 0.5, 0.8, 1.0))];
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "a filled frame with children must cast a box shadow: {:?}", scene.unsupported_features());
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tolerance = Tolerance { per_channel: 3, max_bad_ratio: 0.03 };
+    let report = compare_interiors(&cpu, &gpu, SIZE as usize, SIZE as usize, tolerance).expect("comparable");
+    assert!(report.passes(tolerance), "{}", report.summary());
+}
+
+#[test]
 fn a_gradient_ellipse_drop_shadow_matches_the_cpu_blur() {
     let mut doc = Document::default();
     let page = doc.pages[0];
