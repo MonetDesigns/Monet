@@ -832,18 +832,17 @@ impl Node {
         self.strokes.iter().any(|p| p.visible) && self.stroke.weight > 0.0
     }
 
-    /// How far (local units) this node's visible **layer blurs** spread its own pixels. Blurs stack
-    /// on the same pixels, so their variances add: four 10-radius blurs reach as far as one 20-radius
-    /// blur (`sqrt(4 · 15²) = 30`), not four times as far.
+    /// How far (local units) this node's visible **layer blurs** spread its own pixels. Each blur
+    /// runs on the previous one's output, so their supports add: four 25-radius blurs reach four
+    /// times as far as one, exactly the way their kernels convolve. (Their variances would add only
+    /// for Gaussians; a tent does not, and its support is what a band has to hold.)
     pub fn layer_effects_reach(&self) -> f64 {
-        let variance = self
-            .effects
+        self.effects
             .iter()
             .filter(|e| e.visible && matches!(e.kind, EffectKind::LayerBlur(_)))
             .map(Effect::reach)
             .filter(|r| r.is_finite() && *r > 0.0)
-            .fold(0.0, |sum, r| sum + r * r);
-        variance.sqrt()
+            .sum()
     }
 
     /// Maximum distance (in local units) painting can reach outside the node box.
