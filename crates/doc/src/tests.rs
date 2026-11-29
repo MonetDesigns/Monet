@@ -6,6 +6,27 @@ fn page(doc: &Document) -> NodeId {
 }
 
 #[test]
+fn revision_tracks_mutations_and_survives_take_dirty() {
+    let mut d = Document::new("revision");
+    let p = page(&d);
+    let start = d.revision();
+    let rect = d.create(p, NodeKind::Rectangle, "Rect", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let after_create = d.revision();
+    assert!(after_create > start, "create must bump the revision");
+
+    if let Some(n) = d.node_mut(rect) {
+        n.opacity = 0.5;
+    }
+    let after_edit = d.revision();
+    assert!(after_edit > after_create, "node_mut must bump the revision");
+
+    d.take_dirty();
+    assert_eq!(d.revision(), after_edit, "take_dirty clears ids, not the content version");
+    d.mark_dirty([rect]);
+    assert!(d.revision() > after_edit, "mark_dirty records an external change");
+}
+
+#[test]
 fn new_document_has_one_page() {
     let d = Document::new("x");
     assert_eq!(d.pages.len(), 1);

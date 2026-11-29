@@ -105,7 +105,7 @@ pub type DocResult<T> = Result<T, DocError>;
 /// their bands), both worked out when first asked after a change. Never part of equality or
 /// serialisation.
 #[derive(Clone, Debug, Default)]
-pub struct Dirty(pub std::collections::BTreeSet<NodeId>, std::sync::OnceLock<bool>, std::sync::OnceLock<f64>);
+pub struct Dirty(pub std::collections::BTreeSet<NodeId>, std::sync::OnceLock<bool>, std::sync::OnceLock<f64>, u64);
 
 impl Dirty {
     /// Record node `id` as touched (edited, added or removed).
@@ -113,6 +113,7 @@ impl Dirty {
         self.0.insert(id);
         self.1 = std::sync::OnceLock::new();
         self.2 = std::sync::OnceLock::new();
+        self.3 = self.3.wrapping_add(1);
     }
 }
 
@@ -323,6 +324,7 @@ impl Document {
     /// elsewhere were applied).
     pub fn mark_dirty(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         self.dirty.0.extend(ids);
+        self.dirty.3 = self.dirty.3.wrapping_add(1);
     }
 
     /// Whether any layer of the document is a mask.
@@ -338,6 +340,12 @@ impl Document {
     /// Node ids touched so far (without clearing).
     pub fn dirty(&self) -> &std::collections::BTreeSet<NodeId> {
         &self.dirty.0
+    }
+
+    /// A monotonic content version, bumped by every recorded edit/add/remove. Tile keys use this
+    /// instead of pointer identity; `take_dirty` does not reset it.
+    pub fn revision(&self) -> u64 {
+        self.dirty.3
     }
 
     /// A fresh unused id (in this document's client space during a collaboration session; see
