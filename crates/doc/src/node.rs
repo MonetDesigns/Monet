@@ -878,7 +878,9 @@ impl Node {
         self.effects.iter().filter(|e| e.visible && !matches!(e.kind, EffectKind::LayerBlur(_))).fold(blurred, |r, e| match &e.kind {
             EffectKind::DropShadow(s) => {
                 let g = (s.radius.abs() + s.spread.max(0.0)) * local + miter;
-                let (dx, dy) = (s.offset.0 * local, s.offset.1 * local);
+                // The offset is a page-space distance (the renderer applies it after the node's
+                // transform), so it does not scale with the node the way radius and spread do.
+                let (dx, dy) = s.offset;
                 if g.is_finite() && dx.is_finite() && dy.is_finite() {
                     r.union(blurred.inflate(g, g) + figcraft_geom::kurbo::Vec2::new(dx, dy))
                 } else {
