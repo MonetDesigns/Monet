@@ -23,7 +23,7 @@ use figcraft_doc::{Document, NodeId};
 use figcraft_geom::Affine;
 
 use crate::doc_scene;
-use crate::scene::{Clip, Item, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
+use crate::scene::{Clip, Item, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
 
 /// Samples per pixel the target uses. Tessellated geometry gets its coverage from these.
 const SAMPLES: u32 = 4;
@@ -154,14 +154,77 @@ impl GpuInstance {
     }
 }
 
-/// A tessellated vertex: device pixels, premultiplied colour, device-pixel clip and its corner radii.
+/// A tessellated vertex: device pixels, node-local pixels for a gradient, the paint record index,
+/// device-pixel clip and its corner radii.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct GpuMeshVertex {
     pos: [f32; 2],
-    color: [f32; 4],
+    local: [f32; 2],
+    paint: u32,
     clip: [f32; 4],
     clip_radii: [f32; 4],
+}
+
+/// The paint a mesh evaluates: the same layout as an SDF instance's paint fields, but with no
+/// matrix or shape parameters. One record per mesh draw; the fragment shader indexes it per vertex.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuMeshPaint {
+    size: [f32; 4],
+    p0: [f32; 4],
+    p1: [f32; 4],
+    stop_pos: [f32; 8],
+    stop_col: [[f32; 4]; 6],
+}
+
+impl GpuMeshPaint {
+    fn zeroed() -> Self {
+        Self {
+            size: [0.0; 4],
+            p0: [0.0; 4],
+            p1: [0.0; 4],
+            stop_pos: [0.0; 8],
+            stop_col: [[0.0; 4]; 6],
+        }
+    }
+
+    fn from_mesh(mesh: &MeshNode) -> Self {
+        let opacity = mesh.opacity.clamp(0.0, 1.0);
+        let mut out = Self::zeroed();
+        let mut stop_col = [[0.0; 4]; 6];
+        let (kind, stop_count) = match mesh.paint.as_ref() {
+            None => {
+                let c = mesh.color.premultiplied();
+                stop_col[0] = [c[0] * opacity, c[1] * opacity, c[2] * opacity, c[3] * opacity];
+                (0.0, 1.0)
+            }
+            Some(Paint::Solid(c)) => {
+                let p = c.premultiplied();
+                stop_col[0] = [p[0] * opacity, p[1] * opacity, p[2] * opacity, p[3] * opacity];
+                (0.0, 1.0)
+            }
+            Some(Paint::Gradient { kind, from, to, width, stops }) => {
+                let kind_code = match kind {
+                    crate::scene::GradientKind::Linear => 1.0,
+                    crate::scene::GradientKind::Radial => 2.0,
+                    crate::scene::GradientKind::Angular => 3.0,
+                    crate::scene::GradientKind::Diamond => 4.0,
+                };
+                for (i, s) in stops.iter().enumerate().take(6) {
+                    out.stop_pos[i] = s.at;
+                    let p = s.color.premultiplied();
+                    stop_col[i] = [p[0] * opacity, p[1] * opacity, p[2] * opacity, p[3] * opacity];
+                }
+                out.p0 = [from[0], from[1], to[0], to[1]];
+                out.p1 = [width[0], width[1], 0.0, 0.0];
+                (kind_code, stops.len().min(6) as f32)
+            }
+        };
+        out.size = [mesh.size[0], mesh.size[1], kind, stop_count];
+        out.stop_col = stop_col;
+        out
+    }
 }
 
 /// What one draw in the pass does, in painter's order.
@@ -363,6 +426,7 @@ struct CommandList {
     progressive_plans: Vec<ProgressivePlan>,
     verts: Vec<GpuMeshVertex>,
     indices: Vec<u32>,
+    mesh_paints: Vec<GpuMeshPaint>,
     groups: Vec<GroupPlan>,
     masks: Vec<MaskPlan>,
 }
@@ -381,11 +445,17 @@ impl CommandList {
                         cmds.push(Cmd::Shapes { first: batch as u32, count: (self.instances.len() - batch) as u32 });
                         batch = self.instances.len();
                     }
-                    let opacity = mesh.opacity.clamp(0.0, 1.0);
-                    let premul = mesh.color.premultiplied();
-                    let color = [premul[0] * opacity, premul[1] * opacity, premul[2] * opacity, premul[3] * opacity];
+                    let paint_index = self.mesh_paints.len() as u32;
+                    self.mesh_paints.push(GpuMeshPaint::from_mesh(mesh));
                     let base = self.verts.len() as u32;
-                    self.verts.extend(mesh.verts.iter().map(|p| GpuMeshVertex { pos: *p, color, clip: mesh.clip.0, clip_radii: mesh.clip.1 }));
+                    let local = mesh.local_verts.as_deref();
+                    self.verts.extend(mesh.verts.iter().enumerate().map(|(i, p)| GpuMeshVertex {
+                        pos: *p,
+                        local: local.and_then(|v| v.get(i)).copied().unwrap_or([0.0, 0.0]),
+                        paint: paint_index,
+                        clip: mesh.clip.0,
+                        clip_radii: mesh.clip.1,
+                    }));
                     let first = self.indices.len() as u32;
                     self.indices.extend(mesh.indices.iter().map(|i| i + base));
                     cmds.push(Cmd::Mesh { first, count: mesh.indices.len() as u32 });
@@ -705,6 +775,7 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     bind_globals: wgpu::BindGroup,
     instances_layout: wgpu::BindGroupLayout,
+    mesh_paints_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
     shadow_layout: wgpu::BindGroupLayout,
     inner_layout: wgpu::BindGroupLayout,
@@ -718,6 +789,7 @@ pub struct Renderer {
     instances: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     mesh_verts: Option<(wgpu::Buffer, u64)>,
     mesh_indices: Option<(wgpu::Buffer, u64)>,
+    mesh_paints: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     target: Option<Target>,
     adapter: String,
     max_side: u32,
@@ -854,6 +926,19 @@ impl Renderer {
         });
         let instances_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("instances"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let mesh_paints_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh paints"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1008,7 +1093,7 @@ impl Renderer {
         });
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh"),
-            bind_group_layouts: &[Some(&globals_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&mesh_paints_layout)],
             immediate_size: 0,
         });
         let target_state =
@@ -1040,9 +1125,10 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
-                wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32x4 },
-                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
-                wgpu::VertexAttribute { offset: 40, shader_location: 3, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 2, format: wgpu::VertexFormat::Uint32 },
+                wgpu::VertexAttribute { offset: 20, shader_location: 3, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 36, shader_location: 4, format: wgpu::VertexFormat::Float32x4 },
             ],
         };
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1466,6 +1552,7 @@ impl Renderer {
             globals,
             bind_globals,
             instances_layout,
+            mesh_paints_layout,
             blur_layout,
             shadow_layout,
             inner_layout,
@@ -1479,6 +1566,7 @@ impl Renderer {
             instances: None,
             mesh_verts: None,
             mesh_indices: None,
+            mesh_paints: None,
             target: None,
             adapter: format!("{} ({:?})", info.name, info.backend),
             max_side,
@@ -2045,6 +2133,7 @@ impl Renderer {
         masks: &[Option<MaskResources>],
         bind: &wgpu::BindGroup,
         shadow_bind: Option<&wgpu::BindGroup>,
+        mesh_paint_bind: &wgpu::BindGroup,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("group layer"),
@@ -2080,6 +2169,7 @@ impl Renderer {
                     if !bound_mesh {
                         pass.set_pipeline(&self.mesh_pipeline);
                         pass.set_bind_group(0, &self.bind_globals, &[]);
+                        pass.set_bind_group(1, mesh_paint_bind, &[]);
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                         bound_mesh = true;
@@ -2322,6 +2412,7 @@ impl Renderer {
             progressive_plans,
             verts,
             indices,
+            mesh_paints: mesh_paint_records,
             groups,
             masks,
         } = list;
@@ -2485,6 +2576,36 @@ impl Renderer {
                 self.queue.write_buffer(buffer, 0, &bytes);
             }
         }
+
+        // Mesh paint records: one storage record per mesh draw, shared by the whole frame. At
+        // least one record because an empty storage binding is not portable.
+        let paint_bytes: Vec<u8> = if mesh_paint_records.is_empty() {
+            bytemuck::bytes_of(&GpuMeshPaint::zeroed()).to_vec()
+        } else {
+            bytemuck::cast_slice(&mesh_paint_records).to_vec()
+        };
+        let paint_need = paint_bytes.len() as u64;
+        if self.mesh_paints.as_ref().is_none_or(|(_, _, cap)| *cap < paint_need) {
+            let size = paint_need.next_power_of_two().max(256);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh paints"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mesh paints"),
+                layout: &self.mesh_paints_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            });
+            self.mesh_paints = Some((buffer, bind, size));
+        }
+        if let Some((buffer, _, _)) = self.mesh_paints.as_ref() {
+            self.queue.write_buffer(buffer, 0, &paint_bytes);
+        }
+        let Some((_, mesh_paint_bind, _)) = self.mesh_paints.as_ref() else {
+            return Err(RenderError::Device("the mesh paint buffer was not created".into()));
+        };
 
         let unpadded = w * 4;
         let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -2654,6 +2775,7 @@ impl Renderer {
                 &mask_resources,
                 bind,
                 shadow_bind.as_ref().map(|(_, bind)| bind),
+                mesh_paint_bind,
             );
             group_resources[index] = Some(GroupResources { _target: layer_target, bind: composite_bind, blend });
         }
@@ -2685,6 +2807,7 @@ impl Renderer {
                     &mask_resources,
                     bind,
                     shadow_bind.as_ref().map(|(_, bind)| bind),
+                    mesh_paint_bind,
                 );
             }
             let Some(bind) = self.mask_bind(&content_target.view, &mask_target.view, plan.kind) else {
@@ -2789,6 +2912,7 @@ impl Renderer {
                         if !bound_mesh {
                             pass.set_pipeline(&self.mesh_pipeline);
                             pass.set_bind_group(0, &self.bind_globals, &[]);
+                            pass.set_bind_group(1, mesh_paint_bind, &[]);
                             pass.set_vertex_buffer(0, vb.slice(..));
                             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                             bound_mesh = true;

@@ -183,9 +183,50 @@ pub struct MeshNode {
     pub indices: std::sync::Arc<[u32]>,
     /// The paint, straight sRGB; the renderer premultiplies and folds `opacity` in.
     pub color: Rgba,
+    /// A gradient paint evaluated per fragment; `None` paints `color` flat.
+    /// A path with a gradient carries the gradient here, and its vertices in **node-local**
+    /// coordinates in `local_verts` (the mesh shader evaluates the paint per fragment).
+    pub paint: Option<Paint>,
+    /// The same triangles as `verts`, before the device transform; present exactly when the paint
+    /// is a gradient. The mesh shader needs these to find the gradient's unit box.
+    pub local_verts: Option<std::sync::Arc<[[f32; 2]]>>,
+    /// The node's box in document units; the gradient's `from`/`to`/`width` handles are expressed
+    /// in that box, exactly like an SDF shape's.
+    pub size: [f32; 2],
     /// The node's opacity, 0..=1.
     pub opacity: f32,
     pub clip: Clip,
+}
+
+impl MeshNode {
+    /// A flat-coloured mesh: the legacy path for solid fills, strokes and merged rectangles.
+    pub fn solid(
+        verts: std::sync::Arc<[[f32; 2]]>,
+        indices: std::sync::Arc<[u32]>,
+        color: Rgba,
+        opacity: f32,
+        clip: Clip,
+    ) -> Self {
+        Self { verts, indices, color, paint: None, local_verts: None, size: [0.0, 0.0], opacity, clip }
+    }
+
+    /// A gradient-painted mesh. `local_verts` are the same vertices before the device transform,
+    /// and `size` is the node box the gradient handles live in.
+    pub fn painted(
+        verts: std::sync::Arc<[[f32; 2]]>,
+        indices: std::sync::Arc<[u32]>,
+        paint: Paint,
+        local_verts: std::sync::Arc<[[f32; 2]]>,
+        size: [f32; 2],
+        opacity: f32,
+        clip: Clip,
+    ) -> Self {
+        let color = match &paint {
+            Paint::Solid(c) => *c,
+            Paint::Gradient { .. } => Rgba::new(0.0, 0.0, 0.0, 0.0),
+        };
+        Self { verts, indices, color, paint: Some(paint), local_verts: Some(local_verts), size, opacity, clip }
+    }
 }
 
 /// A shadow cast by an SDF shape: the shape's silhouette, offset, blurred and tinted. A drop shadow
@@ -780,7 +821,7 @@ impl Scene {
                 verts.extend_from_slice(&[[x, y], [x + w, y], [x + w, y + h], [x, y + h]]);
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            MeshNode { verts: std::sync::Arc::from(verts), indices: std::sync::Arc::from(indices), color, opacity, clip }
+            MeshNode::solid(std::sync::Arc::from(verts), std::sync::Arc::from(indices), color, opacity, clip)
         }
 
         let old = std::mem::take(&mut self.items);

@@ -15,7 +15,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_color::{BlendMode, Color, Gradient, GradientKind, Paint};
-use figcraft_doc::{Document, NodeId, NodeKind, StrokeJoin};
+use figcraft_doc::{Document, NodeId, NodeKind, StrokeJoin, VectorNetwork};
+use figcraft_geom::Point;
 use figcraft_gpu::Viewport;
 use figcraft_gpu::diff::{Tolerance, compare, compare_interiors, pixel};
 use figcraft_gpu::scene::Scene;
@@ -224,6 +225,46 @@ fn gradients_match_the_cpu() {
 }
 
 #[test]
+fn a_gradient_on_a_vector_path_matches_the_cpu() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let network = VectorNetwork::from_points(
+        &[Point::new(8.0, 6.0), Point::new(150.0, 24.0), Point::new(58.0, 122.0)],
+        true,
+    );
+    let path = doc.create(page, NodeKind::Vector { network }, "Gradient path", 20.0, 20.0, 170.0, 140.0).expect("vector");
+    if let Ok(n) = doc.get_mut(path) {
+        n.fills = vec![Paint::gradient(Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::new(0.1, 0.55, 0.2, 1.0) },
+                figcraft_color::ColorStop { position: 0.55, color: Color::new(0.95, 0.75, 0.1, 1.0) },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(0.75, 0.1, 0.35, 1.0) },
+            ],
+            from: (0.0, 0.0),
+            to: (1.0, 1.0),
+            width: (0.0, 1.0),
+        })];
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "a gradient path must stay on the GPU: {:?}", scene.unsupported_features());
+    assert_eq!(scene.mesh_count(), 1);
+
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let report = compare(&cpu, &gpu, Tolerance::EDGE).expect("comparable buffers");
+    assert!(report.passes(Tolerance::EDGE), "{}", report.summary());
+    let strict = Tolerance { per_channel: 12, max_bad_ratio: 0.02 };
+    let report = compare(&cpu, &gpu, strict).expect("comparable");
+    assert!(report.passes(strict), "{}", report.summary());
+}
+
+#[test]
 fn ellipses_polygons_and_stars_match_the_cpu() {
     let mut doc = Document::default();
     let page = doc.pages[0];
@@ -365,11 +406,27 @@ fn strokes_are_tessellated_from_the_cpu_outline_and_match_inside() {
         n.stroke.weight = 10.0;
         n.stroke.dashes = vec![16.0, 10.0];
     }
+    let gradient_stroke = rect(&mut doc, page, "Gradient stroke", 145.0, 25.0, 30.0, 80.0, 10.0, Paint::solid(Color::new(0.0, 0.0, 0.0, 0.0)));
+    if let Ok(n) = doc.get_mut(gradient_stroke) {
+        n.fills.clear();
+        n.strokes = vec![Paint::gradient(Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::new(0.15, 0.65, 0.25, 1.0) },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(0.85, 0.15, 0.55, 1.0) },
+            ],
+            from: (0.0, 0.0),
+            to: (0.0, 1.0),
+            width: (1.0, 0.0),
+        })];
+        n.stroke.weight = 7.0;
+        n.stroke.join = StrokeJoin::Round;
+    }
 
     // Both frames must stay on the GPU path: a stroke is a tessellated mesh, not a fallback.
     let scene = doc_scene::build(&doc, page, &viewport());
     assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
-    assert!(scene.mesh_count() >= 2, "each stroke is a mesh");
+    assert!(scene.mesh_count() >= 3, "each stroke is a mesh");
 
     let cpu = cpu_pixels(&doc, page);
     let Some(gpu) = gpu_pixels(&doc, page) else {

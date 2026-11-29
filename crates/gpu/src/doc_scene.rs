@@ -1028,12 +1028,8 @@ fn emit_path_fills(doc: &Document, n: &Node, m: Affine, inner: Clip, opacity: f3
             scene.unsupported("paint-blend", format!("`{}` fill {} blends with {:?}", n.name, index, fill.blend));
             continue;
         }
-        match fill.solid_color() {
-            Some(color) => {
-                scene.push_mesh(MeshNode { verts: verts.clone(), indices: indices.clone(), color: Rgba::from_color(color), opacity, clip: inner })
-            }
-            None => scene.unsupported("gradient-on-path", format!("`{}` fill {index} is a gradient on a path", n.name)),
-        }
+        let Some(paint) = paint_of(fill, scene, &n.name, index) else { continue };
+        push_mesh_paint(scene, n, &tris, verts.clone(), indices.clone(), paint, opacity, inner);
     }
 }
 
@@ -1056,12 +1052,8 @@ fn emit_stroke(doc: &Document, n: &Node, m: Affine, inner: Clip, opacity: f32, s
             scene.unsupported("paint-blend", format!("`{}` stroke {} blends with {:?}", n.name, index, paint.blend));
             continue;
         }
-        match paint.solid_color() {
-            Some(color) => {
-                scene.push_mesh(MeshNode { verts: verts.clone(), indices: indices.clone(), color: Rgba::from_color(color), opacity, clip: inner })
-            }
-            None => scene.unsupported("stroke-paint", format!("`{}` stroke {index} is a gradient or an image", n.name)),
-        }
+        let Some(fill) = paint_of(paint, scene, &n.name, index) else { continue };
+        push_mesh_paint(scene, n, &tris, verts.clone(), indices.clone(), fill, opacity, inner);
     }
 }
 
@@ -1085,13 +1077,13 @@ fn emit_text(n: &Node, base: Affine, inner: Clip, opacity: f32, scene: &mut Scen
     }
     for (style, path) in &by_style {
         let fills = layout.styles.get(*style).and_then(|s| s.fills.as_ref()).unwrap_or(&n.fills);
-        push_path(n, path, figcraft_render::FillRule::Winding, fills, gxf, inner, opacity, scene, "text fill", "text-gradient");
+        push_path(n, path, figcraft_render::FillRule::Winding, fills, gxf, inner, opacity, scene, "text fill");
     }
     if n.has_visible_stroke() {
         let rule = text_stroke_rule(n);
         for path in by_style.values() {
             let area = figcraft_pathops::stroke_outline_of(path, &n.stroke, true, None);
-            push_path(n, &area, rule, &n.strokes, gxf, inner, opacity, scene, "text stroke", "text-stroke-paint");
+            push_path(n, &area, rule, &n.strokes, gxf, inner, opacity, scene, "text stroke");
         }
     }
 }
@@ -1116,7 +1108,6 @@ fn push_path(
     opacity: f32,
     scene: &mut Scene,
     what: &str,
-    gradient_feature: &'static str,
 ) {
     let tris = geometry::tessellate(path, rule);
     if tris.is_empty() {
@@ -1131,12 +1122,8 @@ fn push_path(
             scene.unsupported("paint-blend", format!("`{}` {what} {index} blends with {:?}", n.name, paint.blend));
             continue;
         }
-        match paint.solid_color() {
-            Some(color) => {
-                scene.push_mesh(MeshNode { verts: verts.clone(), indices: indices.clone(), color: Rgba::from_color(color), opacity, clip })
-            }
-            None => scene.unsupported(gradient_feature, format!("`{}` {what} {index} is a gradient or an image", n.name)),
-        }
+        let Some(fill) = paint_of(paint, scene, &n.name, index) else { continue };
+        push_mesh_paint(scene, n, &tris, verts.clone(), indices.clone(), fill, opacity, clip);
     }
 }
 
@@ -1152,6 +1139,28 @@ fn device_geometry(tris: &geometry::Triangles, m: Affine) -> (Arc<[[f32; 2]]>, A
         })
         .collect();
     (Arc::from(verts), Arc::from(tris.tris.clone()))
+}
+
+/// Push one tessellated path with its paint. Solid paths keep the flat-colour fast path; a gradient
+/// carries the node-local triangles so the mesh shader can evaluate the paint in the node's unit box.
+fn push_mesh_paint(
+    scene: &mut Scene,
+    n: &Node,
+    tris: &geometry::Triangles,
+    verts: Arc<[[f32; 2]]>,
+    indices: Arc<[u32]>,
+    paint: Paint,
+    opacity: f32,
+    clip: Clip,
+) {
+    match paint {
+        Paint::Solid(color) => scene.push_mesh(MeshNode::solid(verts, indices, color, opacity, clip)),
+        other => {
+            let local = Arc::from(tris.verts.clone());
+            let size = [n.width as f32, n.height as f32];
+            scene.push_mesh(MeshNode::painted(verts, indices, other, local, size, opacity, clip));
+        }
+    }
 }
 
 /// One fill as a paintable fill. `None` means it was recorded as unsupported.
