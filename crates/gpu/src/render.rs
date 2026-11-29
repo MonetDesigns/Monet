@@ -53,6 +53,7 @@ fn wgsl(name: &str) -> String {
         "shape.wgsl" => include_str!("shaders/shape.wgsl").to_string(),
         "mesh.wgsl" => include_str!("shaders/mesh.wgsl").to_string(),
         "blur.wgsl" => include_str!("shaders/blur.wgsl").to_string(),
+        "blur_compute.wgsl" => include_str!("shaders/blur_compute.wgsl").to_string(),
         "shadow.wgsl" => include_str!("shaders/shadow.wgsl").to_string(),
         "inner.wgsl" => include_str!("shaders/inner.wgsl").to_string(),
         "backdrop.wgsl" => include_str!("shaders/backdrop.wgsl").to_string(),
@@ -443,6 +444,9 @@ struct ShadowResources {
     cover: Option<wgpu::Texture>,
     /// Six passes: inputs are silhouette → ping → pong → ping → pong → ping.
     blur_binds: Vec<wgpu::BindGroup>,
+    /// The same six passes for the compute prefix-sum blur. A small radius is cheaper in the
+    /// fragment loop (no dispatch, no shared-memory scan), so the frame picks per shadow.
+    blur_compute_binds: Vec<wgpu::BindGroup>,
     /// Kept alive for the bind groups' uniform buffers.
     blur_params: Vec<wgpu::Buffer>,
     /// The final blurred texture + tint + clip (drop shadow).
@@ -1000,6 +1004,8 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    /// Prefix-sum box blur for the shadow chain: O(1) per pixel instead of O(r).
+    blur_compute: wgpu::ComputePipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     inner_pipeline: wgpu::RenderPipeline,
     backdrop_pipeline: wgpu::RenderPipeline,
@@ -1017,6 +1023,8 @@ pub struct Renderer {
     instances_layout: wgpu::BindGroupLayout,
     mesh_paints_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
+    /// Layout for [`Renderer::blur_compute`]: source, storage destination, params.
+    blur_compute_layout: wgpu::BindGroupLayout,
     shadow_layout: wgpu::BindGroupLayout,
     inner_layout: wgpu::BindGroupLayout,
     backdrop_layout: wgpu::BindGroupLayout,
@@ -1159,6 +1167,10 @@ impl Renderer {
             label: Some("figcraft-gpu-blend"),
             source: wgpu::ShaderSource::Wgsl(wgsl("blend.wgsl").into()),
         });
+        let blur_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("figcraft-gpu-blur-compute"),
+            source: wgpu::ShaderSource::Wgsl(wgsl("blur_compute.wgsl").into()),
+        });
 
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
@@ -1238,6 +1250,40 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        // The compute blur reads the source, scans a whole 256-pixel segment in shared memory and
+        // stores one byte quad per output pixel. Same integer bytes as the fragment version, but a
+        // window sum is a prefix-sum difference, so the cost no longer grows with the radius.
+        let blur_compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blur compute"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
@@ -1594,6 +1640,19 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let blur_compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blur compute"),
+            bind_group_layouts: &[Some(&blur_compute_layout)],
+            immediate_size: 0,
+        });
+        let blur_compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("blur compute"),
+            layout: Some(&blur_compute_pipeline_layout),
+            module: &blur_compute_shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
             layout: Some(&shadow_pipeline_layout),
@@ -1836,6 +1895,7 @@ impl Renderer {
             pipeline,
             mesh_pipeline,
             blur_pipeline,
+            blur_compute,
             shadow_pipeline,
             inner_pipeline,
             backdrop_pipeline,
@@ -1853,6 +1913,7 @@ impl Renderer {
             instances_layout,
             mesh_paints_layout,
             blur_layout,
+            blur_compute_layout,
             shadow_layout,
             inner_layout,
             backdrop_layout,
@@ -1900,9 +1961,9 @@ impl Renderer {
         let silhouette_msaa_view = silhouette_msaa.create_view(&wgpu::TextureViewDescriptor::default());
         let silhouette = texture("shadow-silhouette", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
         let silhouette_view = silhouette.create_view(&wgpu::TextureViewDescriptor::default());
-        let ping = texture("shadow-ping", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let ping = texture("shadow-ping", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::STORAGE_BINDING);
         let ping_view = ping.create_view(&wgpu::TextureViewDescriptor::default());
-        let pong = texture("shadow-pong", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let pong = texture("shadow-pong", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::STORAGE_BINDING);
         let pong_view = pong.create_view(&wgpu::TextureViewDescriptor::default());
 
         // An inner shadow masks by the shape's coverage; a drop shadow that hides behind its
@@ -1917,9 +1978,11 @@ impl Renderer {
 
         let radii = box_radii(plan.sigma);
         let mut blur_binds = Vec::with_capacity(6);
+        let mut blur_compute_binds = Vec::with_capacity(6);
         let mut blur_params = Vec::with_capacity(6);
         let inputs: [&wgpu::TextureView; 6] = [&silhouette_view, &ping_view, &pong_view, &ping_view, &pong_view, &ping_view];
-        for (i, input) in inputs.iter().enumerate() {
+        let outputs: [&wgpu::TextureView; 6] = [&ping_view, &pong_view, &ping_view, &pong_view, &ping_view, &pong_view];
+        for (i, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
             // The CPU inverts the silhouette's alpha before blurring it (`fx::invert_alpha`), so the
             // first pass reads 255 - byte and the remaining five blur those bytes.
             let invert = i32::from(plan.inner && i == 0);
@@ -1932,6 +1995,15 @@ impl Renderer {
             });
             self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&params));
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blur compute"),
+                layout: &self.blur_compute_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(output) },
+                    wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+                ],
+            });
+            let frag = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blur"),
                 layout: &self.blur_layout,
                 entries: &[
@@ -1940,7 +2012,8 @@ impl Renderer {
                 ],
             });
             blur_params.push(buffer);
-            blur_binds.push(bind);
+            blur_binds.push(frag);
+            blur_compute_binds.push(bind);
         }
 
         let tint = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2019,6 +2092,7 @@ impl Renderer {
             cover_view,
             cover,
             blur_binds,
+            blur_compute_binds,
             blur_params,
             draw_bind,
             inner_bind,
@@ -3047,26 +3121,42 @@ impl Renderer {
                 }
             }
             let blur_passes = shadow_blur_passes();
-            for res in &shadow_resources {
-                for (k, blur_bind) in res.blur_binds.iter().take(blur_passes).enumerate() {
-                    // Even passes write the ping-pong texture, odd ones the other; the last is `pong`.
-                    let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("shadow blur"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.blur_pipeline);
-                    pass.set_bind_group(0, blur_bind, &[]);
-                    pass.draw(0..3, 0..1);
+            for (plan, res) in shadow_plans.iter().zip(&shadow_resources) {
+                // One dispatch per pass: a pass writes a texture the next one reads, so they cannot
+                // share a pass's usage scope. The workgroup grid follows the blur axis.
+                let tw = res.silhouette.width();
+                let th = res.silhouette.height();
+                // A short kernel is cheaper in the fragment loop: the compute pass pays a dispatch
+                // and a shared-memory scan whatever the radius.
+                let compute = plan.sigma > 24.0;
+                for k in 0..blur_passes.min(6) {
+                    if compute {
+                        let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
+                        let (gx, gy) = if k < 3 { (tw.div_ceil(256), th) } else { (th.div_ceil(256), tw) };
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shadow blur"), timestamp_writes: None });
+                        pass.set_pipeline(&self.blur_compute);
+                        pass.set_bind_group(0, blur_bind, &[]);
+                        pass.dispatch_workgroups(gx, gy, 1);
+                    } else {
+                        let Some(blur_bind) = res.blur_binds.get(k) else { break };
+                        let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("shadow blur"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.blur_pipeline);
+                        pass.set_bind_group(0, blur_bind, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
             }
             // Progressive silhouettes: one per node, then each level's six box passes. Every even
