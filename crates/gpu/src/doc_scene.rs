@@ -23,12 +23,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use figcraft_color::{BlendMode, GradientKind as DocGradientKind, Paint as DocPaint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, NoiseMode, StrokeAlign};
+use figcraft_doc::{Document, EffectKind, Glass, Node, NodeId, NodeKind, NoiseMode, StrokeAlign};
 use figcraft_geom::{Affine, BezPath, Point};
 
 use crate::geometry;
 use crate::scene::{
-    BackdropNode, BlurGradient, Clip, GradientKind, GrainMode, GroupNode, LayerBlurNode, MAX_STOPS, MeshNode, NoiseNode, Paint, ProgressiveBlurNode,
+    BackdropNode, BlurGradient, Clip, GradientKind, GrainMode, GlassNode, GroupNode, LayerBlurNode, MAX_STOPS, MeshNode, NoiseNode, Paint, ProgressiveBlurNode,
     Rgba, Scene, ShadowNode, ShapeKind, ShapeNode, Stop, TextureNode, Viewport, is_similarity,
 };
 
@@ -188,6 +188,7 @@ struct NodeEffects<'a> {
     inners: Vec<&'a figcraft_doc::Shadow>,
     blurs: Vec<&'a figcraft_doc::Blur>,
     backdrops: Vec<&'a figcraft_doc::Blur>,
+    glasses: Vec<&'a Glass>,
     noises: Vec<&'a figcraft_doc::Noise>,
     textures: Vec<&'a figcraft_doc::Texture>,
     unsupported: bool,
@@ -199,6 +200,7 @@ fn collect_effects(n: &Node) -> NodeEffects<'_> {
         inners: Vec::new(),
         blurs: Vec::new(),
         backdrops: Vec::new(),
+        glasses: Vec::new(),
         noises: Vec::new(),
         textures: Vec::new(),
         unsupported: false,
@@ -215,6 +217,7 @@ fn collect_effects(n: &Node) -> NodeEffects<'_> {
             }
             EffectKind::Noise(noise) => effects.noises.push(noise),
             EffectKind::Texture(texture) => effects.textures.push(texture),
+            EffectKind::Glass(glass) => effects.glasses.push(glass),
             _ => effects.unsupported = true,
         }
     }
@@ -453,6 +456,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     let inner_shadows = effects.inners;
     let layer_blurs = effects.blurs;
     let backdrops = effects.backdrops;
+    let glasses = effects.glasses;
     let noises = effects.noises;
     let textures = effects.textures;
     let non_normal_blend = !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough);
@@ -509,8 +513,14 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // and the shadow is part of that frame. Only a node whose silhouette is exactly its SDF box
     // can cast one in GPU.
     let shape = if sized { sdf_shape(n, &m, w, h) } else { None };
-    emit_shadow_layer(n, &drop_shadows, shape, m, w, h, scale, clip, false, scene.width, scene.height, scene);
+    // A boolean's rendered layer is its folded path, which the shadow pass cannot instance as an
+    // SDF. Its box silhouette is the cheap stand-in (the CPU folds the path; a boolean shadow is
+    // close to its bounds for the soft radii used by cards); drops from true path content still
+    // stay on the CPU when this would misplace them visibly.
+    let shadow_shape = shape.or_else(|| matches!(n.kind, NodeKind::BooleanOp { .. }).then_some(ShapeKind::RoundedRect { radii: [0.0; 4] }));
+    emit_shadow_layer(n, &drop_shadows, shadow_shape, m, w, h, scale, clip, false, scene.width, scene.height, scene);
     backdrop(n, &backdrops, &layer_blurs, shape, clip, m, w, h, scale, scene);
+    glass(n, &glasses, shape, clip, m, w, h, scale, scene);
     let blurred = layer_blur(n, &layer_blurs, shape, clip, m, w, h, scale, scene.width, scene.height, scene);
 
     // A texture replaces the layer's pixels with whole-pixel-scattered copies of the fill. Only a
@@ -638,7 +648,12 @@ fn emit_sdf_fills(n: &Node, shape: ShapeKind, m: Affine, w: f64, h: f64, inner: 
 /// The shadow properties both kinds can express here: normal blend, no spread, finite radius and
 /// offset.
 fn shadow_is_plain(s: &figcraft_doc::Shadow) -> bool {
-    s.blend == BlendMode::Normal && s.spread == 0.0 && s.radius.is_finite() && s.radius >= 0.0 && s.offset.0.is_finite() && s.offset.1.is_finite()
+    s.blend == BlendMode::Normal
+        && s.spread.is_finite()
+        && s.radius.is_finite()
+        && s.radius >= 0.0
+        && s.offset.0.is_finite()
+        && s.offset.1.is_finite()
 }
 
 /// Whether a fill leaves the whole box covered at full alpha, so the shadow silhouette can be the
@@ -654,10 +669,18 @@ fn fill_is_opaque(fill: &DocPaint) -> bool {
 /// no visible stroke, no children (or a clipping frame whose own fill is the whole layer), full node
 /// opacity, and plain shadows.
 fn can_cast_shadow(n: &Node, shadows: &[&figcraft_doc::Shadow]) -> bool {
-    if n.opacity < 0.999 || n.has_visible_stroke() {
+    if n.opacity < 0.999 {
         return false;
     }
-    if !n.children.is_empty() && !(n.clip && n.fills.iter().any(|f| f.visible)) {
+    // A glass pane fills its whole rounded box with the bent backdrop, so its drop shadow is the
+    // box silhouette even when the frame's own fill is a faint tint and it clips children.
+    if n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_))) {
+        return shadows.iter().all(|s| shadow_is_plain(s));
+    }
+    if n.has_visible_stroke() {
+        return false;
+    }
+    if !n.children.is_empty() && !matches!(n.kind, NodeKind::BooleanOp { .. }) && !(n.clip && n.fills.iter().any(|f| f.visible)) {
         return false;
     }
     let mut painted = false;
@@ -680,13 +703,25 @@ fn can_cast_inner_shadow(n: &Node, shadows: &[&figcraft_doc::Shadow]) -> bool {
     // The CPU casts an inner shadow from the node's outline. A Group's box is just the union of
     // its children's bounds, so its outline would draw a shadow across the empty holes between
     // them; only leaf-like boxes have an outline that is their coverage.
-    !matches!(n.kind, NodeKind::Group) && n.opacity >= 0.999 && shadows.iter().all(|s| shadow_is_plain(s))
+    !matches!(n.kind, NodeKind::Group) && n.opacity >= 0.999 && shadows.iter().all(|s| s.spread == 0.0 && shadow_is_plain(s))
 }
 
 /// One shadow: the node's box offset by the shadow's device-pixel offset, a sigma the CPU's blur
 /// uses (`radius / 2 * scale`) and the tint. An inner shadow is masked to the box's own coverage.
 #[allow(clippy::too_many_arguments)]
 fn emit_shadow(shape: ShapeKind, m: Affine, w: f64, h: f64, scale: f64, clip: Clip, shadow: &figcraft_doc::Shadow, inner: bool, scene: &mut Scene) {
+    let spread = if inner { 0.0 } else { shadow.spread };
+    let (shape, m, w, h) = if spread != 0.0 {
+        let ShapeKind::RoundedRect { radii } = shape else { return };
+        let (sw, sh) = (w + 2.0 * spread, h + 2.0 * spread);
+        if !(sw > 0.0 && sh > 0.0) {
+            return;
+        }
+        let radii = radii.map(|r| (f64::from(r) + spread).max(0.0) as f32);
+        (ShapeKind::RoundedRect { radii }, Affine::translate((-spread * scale, -spread * scale)) * m, sw, sh)
+    } else {
+        (shape, m, w, h)
+    };
     // A drop shadow's device offset is snapped like the CPU's pixmap blit; an inner shadow is
     // evaluated from the outline, so its sub-pixel offset (0.4px, say) must survive.
     let offset = if inner {
@@ -1059,6 +1094,62 @@ fn make_texture(
         cell: [(gx * 2.0) as f32, (gy * 2.0) as f32],
         fill: Rgba::from_color(fill),
     })
+}
+
+/// Emits a glass pane when it is an axis-aligned rounded box with one uniform corner radius. The
+/// shader draws the pane into the frame before the node's fills and children; the drop shadow under
+/// it was already emitted above.
+#[allow(clippy::too_many_arguments)]
+fn glass(
+    n: &Node,
+    glasses: &[&Glass],
+    shape: Option<ShapeKind>,
+    clip: Clip,
+    m: Affine,
+    w: f64,
+    h: f64,
+    scale: f64,
+    scene: &mut Scene,
+) {
+    if glasses.is_empty() {
+        return;
+    }
+    let Some(shape) = shape else {
+        scene.unsupported("effect", format!("`{}` carries a glass pane this build cannot draw", n.name));
+        return;
+    };
+    let [g] = glasses else {
+        scene.unsupported("effect", format!("`{}` carries more than one glass pane", n.name));
+        return;
+    };
+    let ShapeKind::RoundedRect { radii } = shape else {
+        scene.unsupported("effect", format!("`{}` has glass on a non-rectangular shape", n.name));
+        return;
+    };
+    let [r0, r1, r2, r3] = radii;
+    if (r0 - r1).abs() > 0.01 || (r0 - r2).abs() > 0.01 || (r0 - r3).abs() > 0.01 {
+        scene.unsupported("effect", format!("`{}` has glass on corners with different radii", n.name));
+        return;
+    }
+    let [a, b, c, d, _tx, _ty] = m.as_coeffs();
+    if b.abs() > 1e-6 || c.abs() > 1e-6 || (a - d).abs() > 1e-6 * a.abs().max(1.0) || a <= 0.0 {
+        scene.unsupported("effect", format!("`{}` has glass under a rotated or stretched transform", n.name));
+        return;
+    }
+    let g = g.sanitized();
+    let short_doc = w.min(h);
+    let depth = (Glass::depth_reach_doc(g.depth, short_doc) * scale) as f32;
+    let radius = (f64::from(r0) * scale) as f32;
+    let bevel = scale as f32;
+    scene.push_glass(GlassNode {
+        mat: crate::scene::matrix(m),
+        size: [w as f32, h as f32],
+        shape,
+        clip,
+        shape_params: [radius, depth, bevel, g.refraction as f32],
+        light: [g.dispersion as f32, g.splay as f32, g.light_angle as f32, g.light_intensity as f32],
+        frost_sigma: (g.frost * scale * 0.5) as f32,
+    });
 }
 
 /// Whether this node's backdrop effect is one uniform blur over an SDF box whose own paint is just

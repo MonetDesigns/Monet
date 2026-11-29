@@ -23,7 +23,7 @@ use figcraft_doc::{Document, NodeId};
 use figcraft_geom::Affine;
 
 use crate::doc_scene;
-use crate::scene::{BlurGradient, Clip, Item, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
+use crate::scene::{BlurGradient, Clip, GlassNode, Item, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
 
 /// Samples per pixel the target uses. Tessellated geometry gets its coverage from these.
 const SAMPLES: u32 = 4;
@@ -232,6 +232,8 @@ enum Cmd {
     /// A blurred backdrop: instance `first` of the instance buffer, blurred with `sigma` device pixels,
     /// drawn in the box's place before the node's own content.
     Backdrop { first: u32, sigma: f32 },
+    /// Glass pane `n` (index into the frame's glass plans), drawn after the frame is copied and blurred.
+    Glass(usize),
     /// Mono grain over instance `n` of the frame's noise plans.
     Noise(usize),
     /// Rough-edge texture over instance `n` of the frame's texture plans.
@@ -460,6 +462,7 @@ struct CommandList {
     mesh_paints: Vec<GpuMeshPaint>,
     groups: Vec<GroupPlan>,
     masks: Vec<MaskPlan>,
+    glasses: Vec<GlassNode>,
 }
 
 impl CommandList {
@@ -588,6 +591,14 @@ impl CommandList {
                         end: blur.end,
                         color: blur.color,
                     });
+                }
+                Item::Glass(glass) => {
+                    if self.instances.len() > batch {
+                        cmds.push(Cmd::Shapes { first: batch as u32, count: (self.instances.len() - batch) as u32 });
+                    }
+                    batch = self.instances.len();
+                    cmds.push(Cmd::Glass(self.glasses.len()));
+                    self.glasses.push(glass.clone());
                 }
                 Item::Backdrop(backdrop) => {
                     if self.instances.len() > batch {
@@ -800,6 +811,7 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     inner_pipeline: wgpu::RenderPipeline,
     backdrop_pipeline: wgpu::RenderPipeline,
+    glass_pipeline: wgpu::RenderPipeline,
     noise_pipeline: wgpu::RenderPipeline,
     texture_pipeline: wgpu::RenderPipeline,
     progressive_pipeline: wgpu::RenderPipeline,
@@ -816,6 +828,7 @@ pub struct Renderer {
     shadow_layout: wgpu::BindGroupLayout,
     inner_layout: wgpu::BindGroupLayout,
     backdrop_layout: wgpu::BindGroupLayout,
+    glass_layout: wgpu::BindGroupLayout,
     noise_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     progressive_layout: wgpu::BindGroupLayout,
@@ -925,6 +938,10 @@ impl Renderer {
         let backdrop_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-backdrop"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/backdrop.wgsl").into()),
+        });
+        let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("figcraft-gpu-glass"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/glass.wgsl").into()),
         });
         let noise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-noise"),
@@ -1084,9 +1101,35 @@ impl Renderer {
                 count: None,
             }],
         });
+        let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glass"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
         let noise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("noise"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+            label: Some("noise"),            entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
@@ -1207,6 +1250,11 @@ impl Renderer {
         let backdrop_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop"),
             bind_group_layouts: &[Some(&backdrop_layout), Some(&instances_layout)],
+            immediate_size: 0,
+        });
+        let glass_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glass"),
+            bind_group_layouts: &[Some(&glass_layout)],
             immediate_size: 0,
         });
         let noise_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1419,6 +1467,27 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glass"),
+            layout: Some(&glass_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &glass_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &glass_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(single_state(blend()))],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
         let noise_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("noise"),
             layout: Some(&noise_pipeline_layout),
@@ -1578,6 +1647,7 @@ impl Renderer {
             shadow_pipeline,
             inner_pipeline,
             backdrop_pipeline,
+            glass_pipeline,
             noise_pipeline,
             texture_pipeline,
             progressive_pipeline,
@@ -1594,6 +1664,7 @@ impl Renderer {
             shadow_layout,
             inner_layout,
             backdrop_layout,
+            glass_layout,
             noise_layout,
             texture_layout,
             progressive_layout,
@@ -1998,6 +2069,45 @@ impl Renderer {
         Some(BackdropResources { _ping: ping, ping_view, _pong: pong, pong_view, blur_binds, _blur_params: blur_params, draw_bind })
     }
 
+    /// The uniform and bind group for one glass pane over an already-blurred backdrop.
+    fn glass_bind(&self, width: u32, height: u32, plan: &GlassNode, backdrop: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glass params"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let values = [
+            width as f32,
+            height as f32,
+            plan.mat[4],
+            plan.mat[5],
+            plan.size[0],
+            plan.size[1],
+            0.0,
+            0.0,
+            plan.shape_params[0],
+            plan.shape_params[1],
+            plan.shape_params[2],
+            plan.shape_params[3],
+            plan.light[0],
+            plan.light[1],
+            plan.light[2],
+            plan.light[3],
+        ];
+        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&values));
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass"),
+            layout: &self.glass_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(backdrop) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+            ],
+        });
+        (buffer, bind)
+    }
+
     /// Size the frame targets once per size, and attach the blend snapshot only when a blend needs
     /// it. A frame without a blend also releases the snapshot, so a mixed export does not retain a
     /// full-size texture between blended frames.
@@ -2238,6 +2348,7 @@ impl Renderer {
                     }
                     pass.draw(0..6, first..first + count);
                 }
+                Cmd::Glass(_) => {}
                 Cmd::Mesh { first, count } => {
                     let (Some((vb, _)), Some((ib, _))) = (self.mesh_verts.as_ref(), self.mesh_indices.as_ref()) else {
                         continue;
@@ -2491,6 +2602,7 @@ impl Renderer {
             mesh_paints: mesh_paint_records,
             groups,
             masks,
+            glasses,
         } = list;
 
         let unsupported = |feature: &'static str, detail: String| RenderError::Unsupported(vec![crate::scene::Unsupported { feature, detail }]);
@@ -2924,7 +3036,58 @@ impl Renderer {
             let mut bound_shapes = false;
             let mut bound_mesh = false;
             let mut backdrops: Vec<BackdropResources> = Vec::new();
+            let mut glass_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
             for cmd in &cmds {
+                if let Cmd::Glass(index) = *cmd {
+                    let plan = glasses.get(index).cloned();
+                    let Some(plan) = plan else {
+                        continue;
+                    };
+                    let Some(res) = self.backdrop_resources(w, h, plan.frost_sigma.max(0.1), &target.view) else {
+                        continue;
+                    };
+                    drop(pass);
+                    for (k, blur_bind) in res.blur_binds.iter().enumerate() {
+                        let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
+                        let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("glass frost"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        blur_pass.set_pipeline(&self.blur_pipeline);
+                        blur_pass.set_bind_group(0, blur_bind, &[]);
+                        blur_pass.draw(0..3, 0..1);
+                    }
+                    let (glass_uniform, glass_draw) = self.glass_bind(w, h, &plan, &res.pong_view);
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("frame (glass)"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.msaa_view,
+                            depth_slice: None,
+                            resolve_target: Some(&target.view),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.glass_pipeline);
+                    pass.set_bind_group(0, &glass_draw, &[]);
+                    pass.draw(0..3, 0..1);
+                    glass_binds.push((res, glass_uniform, glass_draw));
+                    bound_shapes = false;
+                    bound_mesh = false;
+                    continue;
+                }
                 if let Cmd::Backdrop { first, sigma } = *cmd {
                     // The blur reads what has been drawn so far: close this segment (which resolves
                     // the MSAA target), blur the resolve into a backdrop chain, then resume the pass
@@ -2988,6 +3151,7 @@ impl Renderer {
                         }
                         pass.draw(0..6, first..first + count);
                     }
+                    Cmd::Glass(_) => {}
                     Cmd::Mesh { first, count } => {
                         let (Some((vb, _)), Some((ib, _))) = (self.mesh_verts.as_ref(), self.mesh_indices.as_ref()) else {
                             continue;

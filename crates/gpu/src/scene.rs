@@ -334,6 +334,23 @@ pub struct BlurGradient {
     pub radius: f32,
 }
 
+/// A glass pane: the backdrop under the node's rounded box, bent towards its core and lit at the rim.
+/// The renderer blurs the frame under the node (the frost stand-in) and draws this into the frame at
+/// the node's Z, before its fills, stroke and children.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassNode {
+    pub mat: [f32; 6],
+    pub size: [f32; 2],
+    pub shape: ShapeKind,
+    pub clip: Clip,
+    /// Radius, depth, bevel and refraction in device pixels.
+    pub shape_params: [f32; 4],
+    /// Dispersion, splay, light angle in degrees, light intensity.
+    pub light: [f32; 4],
+    /// The box blur sigma used as the frost stand-in, in device pixels.
+    pub frost_sigma: f32,
+}
+
 /// A layer blur of an SDF box: the box's coverage blurred by the CPU's box approximation and repainted
 /// with the box's own fill. Painted in the box's place (the fill is not drawn sharp), before the node's
 /// children and stroke, which a blurred layer would have included (this build only takes boxes whose
@@ -473,6 +490,7 @@ pub enum Item {
     Mesh(MeshNode),
     Shadow(ShadowNode),
     Blur(LayerBlurNode),
+    Glass(GlassNode),
     ProgressiveBlur(ProgressiveBlurNode),
     Backdrop(BackdropNode),
     Noise(NoiseNode),
@@ -496,6 +514,7 @@ impl Item {
                 inflate(b, shadow.sigma * 3.0 + 1.0).and_then(|b| clipped(b, shadow.clip))
             }
             Item::Blur(blur) => inflate(mapped_box(blur.mat, blur.size), blur.sigma * 3.0 + 1.0).and_then(|b| clipped(b, blur.clip)),
+            Item::Glass(glass) => clipped(mapped_box(glass.mat, glass.size), glass.clip),
             Item::ProgressiveBlur(blur) => {
                 inflate(mapped_box(blur.mat, blur.size), blur.s0.max(blur.s1) * 3.0 + 1.0).and_then(|b| clipped(b, blur.clip))
             }
@@ -1027,6 +1046,11 @@ impl Scene {
         self.push_item(Item::Shadow(shadow));
     }
 
+    /// A glass pane in the box's place (before the node's fills and children).
+    pub fn push_glass(&mut self, glass: GlassNode) {
+        self.push_item(Item::Glass(glass));
+    }
+
     /// A blurred layer in the box's place.
     pub fn push_blur(&mut self, blur: LayerBlurNode) {
         self.push_item(Item::Blur(blur));
@@ -1111,6 +1135,10 @@ impl Scene {
 
     pub fn backdrop_count(&self) -> usize {
         count_items(&self.items, &|item| matches!(item, Item::Backdrop(_)))
+    }
+
+    pub fn glass_count(&self) -> usize {
+        count_items(&self.items, &|item| matches!(item, Item::Glass(_)))
     }
 
     pub fn noise_count(&self) -> usize {

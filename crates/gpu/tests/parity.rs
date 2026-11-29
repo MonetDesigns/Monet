@@ -571,6 +571,40 @@ fn a_drop_shadow_matches_the_cpu_blur() {
 }
 
 #[test]
+fn a_drop_shadow_with_spread_matches_the_cpu_blur() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let card = rect(&mut doc, page, "Card", 40.0, 40.0, 90.0, 60.0, 16.0, Paint::solid(Color::new(0.97, 0.97, 0.97, 1.0)));
+    if let Ok(n) = doc.get_mut(card) {
+        n.effects = vec![figcraft_doc::Effect {
+            kind: figcraft_doc::EffectKind::DropShadow(figcraft_doc::Shadow {
+                color: Color::new(0.0, 0.0, 0.0, 0.55),
+                offset: (4.0, 12.0),
+                radius: 12.0,
+                spread: 6.0,
+                blend: figcraft_color::BlendMode::Normal,
+                show_behind: false,
+            }),
+            visible: true,
+        }];
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "a spread drop shadow must stay on the GPU path: {:?}", scene.unsupported_features());
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tolerance = Tolerance { per_channel: 3, max_bad_ratio: 0.03 };
+    let report = compare_interiors(&cpu, &gpu, SIZE as usize, SIZE as usize, tolerance).expect("comparable");
+    assert!(report.passes(tolerance), "{}", report.summary());
+    let (cpu_shadow, gpu_shadow) = (pixel(&cpu, SIZE as usize, 123, 112).expect("in bounds"), pixel(&gpu, SIZE as usize, 123, 112).expect("in bounds"));
+    assert!(cpu_shadow[3] > 0 && gpu_shadow[3] > 0, "both sides must paint the spread shadow: {cpu_shadow:?} vs {gpu_shadow:?}");
+}
+
+#[test]
 fn a_gradient_ellipse_drop_shadow_matches_the_cpu_blur() {
     let mut doc = Document::default();
     let page = doc.pages[0];
