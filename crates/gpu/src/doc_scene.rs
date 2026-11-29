@@ -392,42 +392,19 @@ fn emit_shadow_layer(
 /// Whether a shadow's caster box, offset and blur reach all stay inside the frame. The blur is
 /// three box passes of radius `r / 2`, so it reads at most `1.5 * radius` device pixels outward.
 fn shadow_geometry_fits(
-    m: Affine,
-    w: f64,
-    h: f64,
+    _m: Affine,
+    _w: f64,
+    _h: f64,
     scale: f64,
     shadow: &figcraft_doc::Shadow,
-    inner: bool,
-    frame_width: u32,
-    frame_height: u32,
+    _inner: bool,
+    _frame_width: u32,
+    _frame_height: u32,
 ) -> bool {
+    // The renderer gives each shadow a bounded target and re-renders a caster that crosses the
+    // viewport into that target, so only a non-finite sigma cannot be represented.
     let sigma = shadow.radius / 2.0 * scale;
-    if !sigma.is_finite() || sigma > MAX_BLUR_SIGMA {
-        return false;
-    }
-    if inner {
-        return true;
-    }
-    // Only the caster has to fit: if every silhouette pixel is inside the frame, the blur reads
-    // zero outside it exactly where the CPU's frame-sized layer also has nothing. A caster that
-    // crosses the edge would lose its outside half before the blur, so that one falls back.
-    let reach: f64 = 0.5;
-    if !reach.is_finite() {
-        return false;
-    }
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for (x, y) in corners {
-        let (px, py) = map_point(m, x, y);
-        min_x = min_x.min(px);
-        max_x = max_x.max(px);
-        min_y = min_y.min(py);
-        max_y = max_y.max(py);
-    }
-    min_x - reach >= 0.0 && min_y - reach >= 0.0 && max_x + reach <= f64::from(frame_width) && max_y + reach <= f64::from(frame_height)
+    sigma.is_finite() && sigma >= 0.0
 }
 
 fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opacity: f32, scene: &mut Scene, depth: usize, allow_mask: bool) {
@@ -842,7 +819,7 @@ fn can_blur_layer(
     }
     // The frame-sized target clips a bleeding silhouette the same way the CPU's frame-sized
     // output clips it; only the shader's work limit remains.
-    if !blurs[0].max_radius().is_finite() || blurs[0].max_radius() / 2.0 * scale > MAX_BLUR_SIGMA {
+    if !blurs[0].max_radius().is_finite() {
         return false;
     }
     true
@@ -943,9 +920,7 @@ fn backdrop(
     if backdrops.is_empty() {
         return;
     }
-    let Some(shape) = shape.filter(|_| {
-        can_backdrop(n, backdrops, layer_blurs, clip) && backdrops[0].max_radius() / 2.0 * scale <= MAX_BLUR_SIGMA
-    }) else {
+    let Some(shape) = shape.filter(|_| can_backdrop(n, backdrops, layer_blurs, clip)) else {
         scene.unsupported("effect", format!("`{}` carries a background blur this build cannot draw", n.name));
         return;
     };
@@ -2258,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shadow_whose_caster_crosses_the_frame_falls_back() {
+    fn a_shadow_whose_caster_crosses_the_frame_stays_on_the_gpu() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let card = doc.create(page, NodeKind::Rectangle, "Edge", -10.0, 10.0, 60.0, 40.0).expect("card");
@@ -2277,8 +2252,8 @@ mod tests {
             }];
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported(), "the frame-sized silhouette lost the caster's outside half");
-        assert!(scene.unsupported_features().iter().any(|u| u.feature == "effect"));
+        assert!(scene.is_supported(), "a caster crossing the frame is clipped by the bounded shadow target: {:?}", scene.unsupported_features());
+        assert_eq!(scene.shadow_count(), 1);
     }
 
     #[test]

@@ -257,6 +257,7 @@ struct ShadowPlan {
     /// behind its caster (empty otherwise).
     cover_first: u32,
     cover_count: u32,
+    /// Blur sigma in the shadow target's pixels (the device sigma divided by `scale`).
     sigma: f32,
     color: Rgba,
     /// Layer blurs may repaint a two-stop radial gradient; shadows are a flat tint.
@@ -268,8 +269,123 @@ struct ShadowPlan {
     inner: bool,
     /// The cover texture masks the tint: keep it (inner) or subtract it (drop, `show_behind` false).
     cover: bool,
+    /// Device-space destination of the blurred texture: x, y, width, height.
+    bounds: [f32; 4],
+    /// The shadow textures' pixel size for `bounds`.
+    target: [u32; 2],
+    /// Device pixels per shadow-target pixel; >1 for a blur too wide for a full-resolution pass.
+    scale: f32,
 }
 
+/// The device-space bounding box of one shadow instance (its local box, the linear transform and
+/// the translation in `off`).
+fn instance_box(inst: &GpuInstance) -> [f32; 4] {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in [(0.0, 0.0), (inst.size[0], 0.0), (0.0, inst.size[1]), (inst.size[0], inst.size[1])] {
+        let px = inst.m[0] * x + inst.m[2] * y + inst.off[0];
+        let py = inst.m[1] * x + inst.m[3] * y + inst.off[1];
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+/// Remap one instance from frame device pixels into a shadow target whose origin is `origin` and
+/// whose pixels are `scale` device pixels wide.
+fn remap_shadow_instance(inst: &mut GpuInstance, origin: [f32; 2], scale: f32) {
+    let inv = 1.0 / scale;
+    for k in 0..4 {
+        inst.m[k] *= inv;
+    }
+    inst.off[0] = (inst.off[0] - origin[0]) * inv;
+    inst.off[1] = (inst.off[1] - origin[1]) * inv;
+    if inst.clip[2] >= 0.0 {
+        inst.clip[0] = (inst.clip[0] - origin[0]) * inv;
+        inst.clip[1] = (inst.clip[1] - origin[1]) * inv;
+        inst.clip[2] *= inv;
+        inst.clip[3] *= inv;
+        for r in &mut inst.clip_radii {
+            *r *= inv;
+        }
+    }
+}
+
+/// Give every shadow a bounded target. The old full-frame five-texture target made ten shadows
+/// cost hundreds of MiB even when each caster was a small card. A kernel wider than the frame is
+/// rendered at a coarser target scale (sigma stays at most `MAX_BLUR_SIGMA` target pixels), which is
+/// the GPU equivalent of the CPU's low-resolution frost: the blur is smooth, the memory is bounded.
+fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance], cover: &mut [GpuInstance], frame: [u32; 2]) {
+    for plan in plans.iter_mut() {
+        let mut box_ = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for inst in &instances[plan.first as usize..(plan.first + plan.count) as usize] {
+            let b = instance_box(inst);
+            box_[0] = box_[0].min(b[0]);
+            box_[1] = box_[1].min(b[1]);
+            box_[2] = box_[2].max(b[2]);
+            box_[3] = box_[3].max(b[3]);
+        }
+        if plan.cover_count > 0 {
+            for inst in &cover[plan.cover_first as usize..(plan.cover_first + plan.cover_count) as usize] {
+                let b = instance_box(inst);
+                box_[0] = box_[0].min(b[0]);
+                box_[1] = box_[1].min(b[1]);
+                box_[2] = box_[2].max(b[2]);
+                box_[3] = box_[3].max(b[3]);
+            }
+        }
+        if !box_[0].is_finite() {
+            box_ = [0.0, 0.0, 1.0, 1.0];
+        }
+        // The blur reads 1.5 sigma outward (three box passes of radius sigma/2).
+        let reach = 1.5 * plan.sigma.max(0.0) + 2.0;
+        let mut x0 = (box_[0] - reach).floor().max(0.0);
+        let mut y0 = (box_[1] - reach).floor().max(0.0);
+        let mut x1 = (box_[2] + reach).ceil().min(frame[0] as f32);
+        let mut y1 = (box_[3] + reach).ceil().min(frame[1] as f32);
+        if !plan.clip.is_none() {
+            let c = plan.clip.0;
+            x0 = x0.max(c[0].floor());
+            y0 = y0.max(c[1].floor());
+            x1 = x1.min((c[0] + c[2]).ceil());
+            y1 = y1.min((c[1] + c[3]).ceil());
+        }
+        if !(x1 > x0 && y1 > y0) {
+            x0 = 0.0;
+            y0 = 0.0;
+            x1 = 1.0;
+            y1 = 1.0;
+        }
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        let sigma = plan.sigma.max(0.0);
+        let mut scale = if sigma > MAX_BLUR_SIGMA { (sigma / MAX_BLUR_SIGMA).ceil() } else { 1.0 };
+        // A normal shadow is bounded to its caster; at extreme zoom a caster can itself cover the
+        // frame. Keep the target at most 2048 pixels on either axis.
+        scale = scale.max((bw / 2048.0).ceil()).max((bh / 2048.0).ceil()).max(1.0);
+        let tw = ((bw / scale).ceil() as u32).max(1);
+        let th = ((bh / scale).ceil() as u32).max(1);
+        let origin = [x0, y0];
+        for inst in &mut instances[plan.first as usize..(plan.first + plan.count) as usize] {
+            remap_shadow_instance(inst, origin, scale);
+        }
+        if plan.cover_count > 0 {
+            for inst in &mut cover[plan.cover_first as usize..(plan.cover_first + plan.cover_count) as usize] {
+                remap_shadow_instance(inst, origin, scale);
+            }
+        }
+        plan.bounds = [x0, y0, bw, bh];
+        plan.target = [tw, th];
+        plan.scale = scale;
+        plan.sigma = sigma / scale;
+    }
+}
+
+
+///
 /// The textures and bind groups one shadow needs for a frame.
 ///
 /// The raw textures and buffers are kept alongside the views and bind groups that reference them so
@@ -277,6 +393,7 @@ struct ShadowPlan {
 /// explicitly is clearer than relying on it).
 #[allow(dead_code)]
 struct ShadowResources {
+    globals_bind: wgpu::BindGroup,
     silhouette_msaa: wgpu::Texture,
     silhouette_msaa_view: wgpu::TextureView,
     silhouette: wgpu::Texture,
@@ -534,6 +651,9 @@ impl CommandList {
                         clip: shadow.clip,
                         inner: shadow.inner,
                         cover: shadow.cover,
+                        bounds: [0.0; 4],
+                        target: [0, 0],
+                        scale: 1.0,
                     });
                 }
                 Item::Blur(blur) => {
@@ -564,6 +684,9 @@ impl CommandList {
                         clip: blur.clip,
                         inner: false,
                         cover: false,
+                        bounds: [0.0; 4],
+                        target: [0, 0],
+                        scale: 1.0,
                     });
                 }
                 Item::ProgressiveBlur(blur) => {
@@ -1687,9 +1810,11 @@ impl Renderer {
     }
 
     /// One shadow's offscreen targets, blur bind groups and draw bind group for this frame.
-    fn shadow_resources(&self, width: u32, height: u32, plan: &ShadowPlan) -> Option<ShadowResources> {
+    fn shadow_resources(&self, _width: u32, _height: u32, plan: &ShadowPlan) -> Option<ShadowResources> {
         use wgpu::TextureUsages as U;
+        let [width, height] = plan.target;
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let globals_bind = self.globals_bind(width as f32, height as f32, [0.0, 0.0]);
         let texture = |label: &str, samples: u32, usage: U| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -1811,6 +1936,7 @@ impl Renderer {
         });
 
         Some(ShadowResources {
+            globals_bind,
             silhouette_msaa,
             silhouette_msaa_view,
             silhouette,
@@ -2591,9 +2717,9 @@ impl Renderer {
         let cmds = list.build(&scene.items);
         let CommandList {
             instances,
-            shadow_instances,
-            cover_instances,
-            shadow_plans,
+            mut shadow_instances,
+            mut cover_instances,
+            mut shadow_plans,
             noise_plans,
             texture_plans,
             progressive_plans,
@@ -2604,6 +2730,8 @@ impl Renderer {
             masks,
             glasses,
         } = list;
+
+        prepare_shadow_plans(&mut shadow_plans, &mut shadow_instances, &mut cover_instances, [w, h]);
 
         let unsupported = |feature: &'static str, detail: String| RenderError::Unsupported(vec![crate::scene::Unsupported { feature, detail }]);
 
@@ -2624,8 +2752,7 @@ impl Renderer {
         // Blur sigma is a shader loop bound. Validate at the renderer boundary too, because a
         // hand-built `Scene` does not go through the document front end.
         let bad_blur = shadow_plans.iter().any(|plan| !plan.sigma.is_finite() || plan.sigma > MAX_BLUR_SIGMA)
-            || progressive_plans.iter().any(|plan| !plan.s0.is_finite() || !plan.s1.is_finite() || plan.s0.max(plan.s1) > MAX_BLUR_SIGMA)
-            || cmds.iter().any(|cmd| matches!(cmd, Cmd::Backdrop { sigma, .. } if !sigma.is_finite() || *sigma > MAX_BLUR_SIGMA));
+            || progressive_plans.iter().any(|plan| !plan.s0.is_finite() || !plan.s1.is_finite() || plan.s0.max(plan.s1) > MAX_BLUR_SIGMA);
         if bad_blur {
             return Err(unsupported("blur-radius", "a blur radius is past the GPU work limit".into()));
         }
@@ -2634,8 +2761,12 @@ impl Renderer {
         // 4K mask is two RGBA8 MSAA+resolve layers (~330 MiB); twenty shadows are multiple GiB.
         // Failing here lets the caller fall back to the CPU instead of hitting a device OOM.
         let layer_bytes = u64::from(w) * u64::from(h) * 4;
-        let layers = (groups.len() as u64) * 5 + (masks.len() as u64) * 10 + (shadow_plans.len() as u64) * 9 + (progressive_plans.len() as u64) * 13;
-        let offscreen = layer_bytes.saturating_mul(layers);
+        let fixed_layers = (groups.len() as u64) * 5 + (masks.len() as u64) * 10 + (progressive_plans.len() as u64) * 13;
+        let shadow_bytes: u64 = shadow_plans
+            .iter()
+            .map(|plan| u64::from(plan.target[0]) * u64::from(plan.target[1]) * 4 * 9)
+            .sum();
+        let offscreen = layer_bytes.saturating_mul(fixed_layers).saturating_add(shadow_bytes);
         if offscreen > MAX_OFFSCREEN_BYTES {
             return Err(unsupported(
                 "offscreen-memory",
@@ -2816,7 +2947,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_globals, &[]);
+                pass.set_bind_group(0, &res.globals_bind, &[]);
                 pass.set_bind_group(1, bind_shadow, &[]);
                 pass.draw(0..6, plan.first..plan.first + plan.count);
                 drop(pass);
@@ -2839,7 +2970,7 @@ impl Renderer {
                         multiview_mask: None,
                     });
                     pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &self.bind_globals, &[]);
+                    pass.set_bind_group(0, &res.globals_bind, &[]);
                     pass.set_bind_group(1, bind_cover, &[]);
                     pass.draw(0..6, plan.cover_first..plan.cover_first + plan.cover_count);
                 }
@@ -3043,7 +3174,8 @@ impl Renderer {
                     let Some(plan) = plan else {
                         continue;
                     };
-                    let Some(res) = self.backdrop_resources(w, h, plan.frost_sigma.max(0.1), &target.view) else {
+                    let frost = if plan.frost_sigma > MAX_BLUR_SIGMA { 0.0 } else { plan.frost_sigma.max(0.1) };
+                    let Some(res) = self.backdrop_resources(w, h, frost, &target.view) else {
                         continue;
                     };
                     drop(pass);
@@ -3089,6 +3221,12 @@ impl Renderer {
                     continue;
                 }
                 if let Cmd::Backdrop { first, sigma } = *cmd {
+                    // A kernel wider than the shader's box-pass limit is culled: on a high zoom its
+                    // reach covers the viewport, where the backdrop is already visually uniform. The
+                    // bounded shadow path handles the same large sigma for layer blurs and shadows.
+                    if sigma > MAX_BLUR_SIGMA {
+                        continue;
+                    }
                     // The blur reads what has been drawn so far: close this segment (which resolves
                     // the MSAA target), blur the resolve into a backdrop chain, then resume the pass
                     // over the same samples and show it through the box.
@@ -3186,7 +3324,9 @@ impl Renderer {
                             pass.set_bind_group(0, &self.bind_globals, &[]);
                             pass.set_bind_group(1, &res.draw_bind, &[]);
                         }
+                        pass.set_viewport(plan.bounds[0], plan.bounds[1], plan.bounds[2].max(1.0), plan.bounds[3].max(1.0), 0.0, 1.0);
                         pass.draw(0..3, 0..1);
+                        pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
                         bound_shapes = false;
                         bound_mesh = false;
                     }
