@@ -59,11 +59,23 @@ fn canvas_frame_probe() {
         eprintln!("no adapter");
         return;
     };
-    let names = ["glass-and-vectors", "ridgeline-app", "ridgeline-design-system", "ridgeline-onboarding", "ridgeline-studio-dashboard"];
+    let all = ["glass-and-vectors", "ridgeline-app", "ridgeline-design-system", "ridgeline-onboarding", "ridgeline-studio-dashboard"];
+    // Narrow the probe while chasing one frame: MONET_PROBE_ONLY=name[,name] and
+    // MONET_PROBE_SCALES=1[,4]. Unset means every document at both scales.
+    let only = std::env::var("MONET_PROBE_ONLY").ok();
+    let names: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|n| only.as_deref().is_none_or(|o| o.split(',').any(|x| x.trim() == *n)))
+        .collect();
+    let scales: Vec<f64> = std::env::var("MONET_PROBE_SCALES")
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1.0f64, 4.0]);
     let (w, h) = (1440u32, 960u32);
     for name in names {
         let (mut doc, page) = load(name);
-        for scale in [1.0f64, 4.0] {
+        for scale in scales.iter().copied() {
             let bounds = doc.page_content_bounds(page).unwrap_or(figcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 });
             let cx = (bounds.x0 + bounds.x1) * 0.5;
             let cy = (bounds.y0 + bounds.y1) * 0.5;
