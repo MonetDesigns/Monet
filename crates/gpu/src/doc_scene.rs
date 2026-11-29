@@ -641,7 +641,16 @@ fn shadow_is_plain(s: &figcraft_doc::Shadow) -> bool {
     s.blend == BlendMode::Normal && s.spread == 0.0 && s.radius.is_finite() && s.radius >= 0.0 && s.offset.0.is_finite() && s.offset.1.is_finite()
 }
 
-/// Whether this node casts its drop shadows from exactly its SDF box: an opaque solid fill or fills,
+/// Whether a fill leaves the whole box covered at full alpha, so the shadow silhouette can be the
+/// box. A gradient whose every stop is opaque is just as opaque as a solid colour.
+fn fill_is_opaque(fill: &DocPaint) -> bool {
+    if let Some(color) = fill.solid_color() {
+        return color.a >= 0.999;
+    }
+    matches!(&fill.kind, PaintKind::Gradient(g) if !g.stops.is_empty() && g.stops.iter().all(|s| s.color.a >= 0.999))
+}
+
+/// Whether this node casts its drop shadows from exactly its SDF box: one opaque fill or gradient,
 /// no visible stroke, no children (or a clipping frame whose own fill is the whole layer), full node
 /// opacity, and plain shadows.
 fn can_cast_shadow(n: &Node, shadows: &[&figcraft_doc::Shadow]) -> bool {
@@ -653,8 +662,11 @@ fn can_cast_shadow(n: &Node, shadows: &[&figcraft_doc::Shadow]) -> bool {
     }
     let mut painted = false;
     for fill in n.fills.iter().filter(|f| f.visible) {
+        if painted {
+            return false;
+        }
         painted = true;
-        if !matches!(fill.blend, BlendMode::Normal) || fill.opacity < 0.999 || fill.solid_color().is_none_or(|c| c.a < 0.999) {
+        if !matches!(fill.blend, BlendMode::Normal) || fill.opacity < 0.999 || !fill_is_opaque(fill) {
             return false;
         }
     }
@@ -1049,24 +1061,21 @@ fn make_texture(
     })
 }
 
-/// Whether this node's backdrop effect is one uniform blur over an SDF box whose layer is just its
-/// own fill (no children, no layer blur on top, no clip, no group opacity). The CPU paints the
-/// blurred backdrop into the layer first, so the node's fills, shadows and strokes go over it.
-fn can_backdrop(n: &Node, backdrops: &[&figcraft_doc::Blur], layer_blurs: &[&figcraft_doc::Blur], clip: Clip) -> bool {
+/// Whether this node's backdrop effect is one uniform blur over an SDF box whose own paint is just
+/// its fill. The CPU paints the blurred backdrop into the layer first (masked by the node's fill
+/// outline), then its fills, stroke and children go over it; children and a stroke do not change
+/// that, only a layer blur or a non-normal/translucent node composite does.
+fn can_backdrop(n: &Node, backdrops: &[&figcraft_doc::Blur], layer_blurs: &[&figcraft_doc::Blur], _clip: Clip) -> bool {
     let [blur] = backdrops else {
         return false;
     };
     if blur.is_progressive() || !blur.max_radius().is_finite() {
         return false;
     }
-    if !n.children.is_empty() || n.clip || !clip.is_none() || !layer_blurs.is_empty() {
+    if !layer_blurs.is_empty() {
         return false;
     }
-    if n.has_visible_stroke() {
-        // The CPU masks the backdrop by the node's fill outline; a stroke widens what it covers.
-        return false;
-    }
-    if n.opacity < 0.999 || !matches!(n.blend, BlendMode::Normal) {
+    if n.opacity < 0.999 || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) {
         return false;
     }
     // The blurred backdrop is one layer image: several visible fills would each be painted over it,
@@ -1852,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn a_background_blur_over_children_falls_back() {
+    fn a_background_blur_over_children_stays_on_the_gpu() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let frame = doc.create(page, NodeKind::Frame, "Frosted", 10.0, 10.0, 60.0, 40.0).expect("frame");
@@ -1862,8 +1871,10 @@ mod tests {
             n.effects = vec![figcraft_doc::Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(8.0)), visible: true }];
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported(), "the layer's children are part of what the CPU shows over the backdrop");
-        assert!(scene.unsupported_features().iter().any(|u| u.feature == "effect"));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        assert_eq!(scene.backdrop_count(), 1);
+        assert!(matches!(scene.items.first(), Some(crate::scene::Item::Backdrop(_))), "the backdrop paints before the frame");
+        assert!(scene.items.len() >= 3, "the frame and its child follow the backdrop");
     }
 
     #[test]

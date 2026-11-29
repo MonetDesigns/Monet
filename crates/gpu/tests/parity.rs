@@ -571,6 +571,53 @@ fn a_drop_shadow_matches_the_cpu_blur() {
 }
 
 #[test]
+fn a_gradient_ellipse_drop_shadow_matches_the_cpu_blur() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let sun = doc
+        .create(page, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Sun", 40.0, 40.0, 100.0, 100.0)
+        .expect("ellipse");
+    if let Ok(n) = doc.get_mut(sun) {
+        n.fills = vec![Paint::gradient(Gradient {
+            kind: GradientKind::Radial,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::new(1.0, 0.95, 0.78, 1.0) },
+                figcraft_color::ColorStop { position: 0.55, color: Color::new(1.0, 0.76, 0.3, 1.0) },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(1.0, 0.54, 0.24, 1.0) },
+            ],
+            from: (0.5, 0.5),
+            to: (0.5, 1.0),
+            width: (1.0, 0.5),
+        })];
+        n.effects = vec![figcraft_doc::Effect {
+            kind: figcraft_doc::EffectKind::DropShadow(figcraft_doc::Shadow {
+                color: Color::new(1.0, 0.7, 0.3, 0.55),
+                offset: (0.0, 0.0),
+                radius: 20.0,
+                spread: 0.0,
+                blend: BlendMode::Normal,
+                show_behind: true,
+            }),
+            visible: true,
+        }];
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "an opaque gradient shadow must stay on the GPU path: {:?}", scene.unsupported_features());
+    assert_eq!(scene.shadow_count(), 1);
+
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tol = Tolerance { per_channel: 2, max_bad_ratio: 0.02 };
+    let report = compare_interiors(&cpu, &gpu, SIZE as usize, SIZE as usize, tol).expect("comparable");
+    assert!(report.passes(tol), "{}", report.summary());
+}
+
+#[test]
 fn an_inner_shadow_matches_the_cpu_blur() {
     let mut doc = Document::default();
     let page = doc.pages[0];
@@ -1139,6 +1186,38 @@ fn a_progressive_layer_blur_matches_the_cpu_blur() {
         (pixel(&cpu, SIZE as usize, 100, 153).expect("in bounds"), pixel(&gpu, SIZE as usize, 100, 153).expect("in bounds"));
     assert!(cpu_bottom[3] > 8, "the CPU drew no spill at the blurred end: {cpu_bottom:?}");
     assert!(gpu_bottom[3] > 8, "the GPU drew no spill at the blurred end: {gpu_bottom:?}");
+}
+
+#[test]
+fn a_background_blur_with_a_child_and_a_stroke_matches_the_cpu() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let _red = rect(&mut doc, page, "Red", 0.0, 0.0, 100.0, 200.0, 0.0, Paint::solid(Color::new(0.9, 0.2, 0.15, 1.0)));
+    let _blue = rect(&mut doc, page, "Blue", 100.0, 0.0, 100.0, 200.0, 0.0, Paint::solid(Color::new(0.15, 0.3, 0.9, 1.0)));
+    let card = doc.create(page, NodeKind::Frame, "Card", 50.0, 50.0, 110.0, 100.0).expect("frame");
+    if let Ok(n) = doc.get_mut(card) {
+        n.corners.radii = [16.0; 4];
+        n.fills = vec![Paint::solid(Color::new(1.0, 1.0, 1.0, 0.2))];
+        n.strokes = vec![Paint::solid(Color::new(1.0, 1.0, 1.0, 0.7))];
+        n.blend = BlendMode::PassThrough;
+        n.effects = vec![figcraft_doc::Effect { kind: figcraft_doc::EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(10.0)), visible: true }];
+    }
+    let _child = rect(&mut doc, card, "Badge", 14.0, 14.0, 34.0, 20.0, 6.0, Paint::solid(Color::new(1.0, 0.85, 0.2, 0.9)));
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "a blurred container must stay on the GPU path: {:?}", scene.unsupported_features());
+    assert_eq!(scene.backdrop_count(), 1);
+    assert!(scene.shapes().count() >= 3, "frame fill/stroke and the child are drawn");
+
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tol = Tolerance { per_channel: 3, max_bad_ratio: 0.03 };
+    let report = compare_interiors(&cpu, &gpu, SIZE as usize, SIZE as usize, tol).expect("comparable");
+    assert!(report.passes(tol), "{}", report.summary());
 }
 
 #[test]
