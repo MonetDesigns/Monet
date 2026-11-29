@@ -40,6 +40,33 @@ const MAX_BLUR_SIGMA: f32 = 128.0;
 /// How many of a shadow's six box passes to record. A diagnostic only: `MONET_SHADOW_BLUR_PASSES=0`
 /// renders the unblurred silhouette, which is wrong to look at but isolates the blur's GPU time from
 /// the silhouette and composite passes around it.
+/// The WGSL for one pass. `MONET_SHADER_DIR` overrides the built-in file by name, so an effect's
+/// implementation can be replaced without rebuilding the crate; a missing or unreadable override
+/// falls back to the embedded copy rather than failing the frame.
+fn wgsl(name: &str) -> String {
+    if let Some(dir) = std::env::var_os("MONET_SHADER_DIR") {
+        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join(name)) {
+            return text;
+        }
+    }
+    match name {
+        "shape.wgsl" => include_str!("shaders/shape.wgsl").to_string(),
+        "mesh.wgsl" => include_str!("shaders/mesh.wgsl").to_string(),
+        "blur.wgsl" => include_str!("shaders/blur.wgsl").to_string(),
+        "shadow.wgsl" => include_str!("shaders/shadow.wgsl").to_string(),
+        "inner.wgsl" => include_str!("shaders/inner.wgsl").to_string(),
+        "backdrop.wgsl" => include_str!("shaders/backdrop.wgsl").to_string(),
+        "glass.wgsl" => include_str!("shaders/glass.wgsl").to_string(),
+        "noise.wgsl" => include_str!("shaders/noise.wgsl").to_string(),
+        "texture.wgsl" => include_str!("shaders/texture.wgsl").to_string(),
+        "progressive.wgsl" => include_str!("shaders/progressive.wgsl").to_string(),
+        "composite.wgsl" => include_str!("shaders/composite.wgsl").to_string(),
+        "mask.wgsl" => include_str!("shaders/mask.wgsl").to_string(),
+        "blend.wgsl" => include_str!("shaders/blend.wgsl").to_string(),
+        other => panic!("no built-in WGSL named {other}"),
+    }
+}
+
 fn shadow_blur_passes() -> usize {
     std::env::var("MONET_SHADOW_BLUR_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(6).min(6)
 }
@@ -1082,55 +1109,55 @@ impl Renderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-shape"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shape.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("shape.wgsl").into()),
         });
         let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-mesh"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mesh.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("mesh.wgsl").into()),
         });
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blur"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("blur.wgsl").into()),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-shadow"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadow.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("shadow.wgsl").into()),
         });
         let inner_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-inner-shadow"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/inner.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("inner.wgsl").into()),
         });
         let backdrop_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-backdrop"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/backdrop.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("backdrop.wgsl").into()),
         });
         let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-glass"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/glass.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("glass.wgsl").into()),
         });
         let noise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-noise"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noise.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("noise.wgsl").into()),
         });
         let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-texture"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/texture.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("texture.wgsl").into()),
         });
         let progressive_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-progressive"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/progressive.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("progressive.wgsl").into()),
         });
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-composite"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("composite.wgsl").into()),
         });
         let mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-mask"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mask.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("mask.wgsl").into()),
         });
         let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blend"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blend.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("blend.wgsl").into()),
         });
 
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
