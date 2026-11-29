@@ -398,6 +398,13 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         let (bw, bh) = (x1 - x0, y1 - y0);
         let sigma = plan.sigma.max(0.0);
         let mut scale = if sigma > MAX_BLUR_SIGMA { (sigma / MAX_BLUR_SIGMA).ceil() } else { 1.0 };
+        // A shadow is low-frequency by construction, so its offscreen chain does not need full
+        // resolution: half scale is a quarter of the pixels for both the caster pass and the blur,
+        // and the composite's bilinear tap puts it back. Small shadows keep 1:1 because their
+        // target is already a few thousand pixels.
+        if sigma >= 8.0 && scale < 2.0 {
+            scale = 2.0;
+        }
         // A normal shadow is bounded to its caster; at extreme zoom a caster can itself cover the
         // frame. Keep the target at most 2048 pixels on either axis.
         scale = scale.max((bw / 2048.0).ceil()).max((bh / 2048.0).ceil()).max(1.0);
@@ -416,6 +423,12 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         plan.target = [tw, th];
         plan.scale = scale;
         plan.sigma = sigma / scale;
+        if std::env::var_os("MONET_SHADOW_DEBUG").is_some() {
+            eprintln!(
+                "SHADOW sigma={sigma:.2} scale={scale:.2} bounds=({x0:.0},{y0:.0},{bw:.0},{bh:.0}) target={tw}x{th} inner={} cover={}",
+                plan.inner, plan.cover
+            );
+        }
     }
 }
 
