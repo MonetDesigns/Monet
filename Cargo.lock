@@ -2621,6 +2621,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "figcraft-pipeline"
+version = "2648.15.0"
+dependencies = [
+ "figcraft-color",
+ "figcraft-doc",
+ "figcraft-geom",
+]
+
+[[package]]
 name = "figcraft-plugin"
 version = "2648.15.0"
 dependencies = [
@@ -2665,6 +2674,7 @@ dependencies = [
  "figcraft-format",
  "figcraft-geom",
  "figcraft-pathops",
+ "figcraft-pipeline",
  "figcraft-text",
  "image",
  "log",

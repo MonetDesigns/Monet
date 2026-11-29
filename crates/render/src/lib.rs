@@ -21,6 +21,7 @@ pub mod images;
 pub mod lod;
 pub mod paint;
 pub mod pattern;
+pub mod pipeline_backend;
 pub mod retained;
 pub mod shade;
 pub mod shadow;
