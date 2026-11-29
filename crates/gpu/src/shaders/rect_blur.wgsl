@@ -24,7 +24,14 @@ struct Params {
   blur: f32,
 };
 
+struct Tint {
+  color: vec4<f32>,
+  // Device-pixel clip [x, y, w, h]; w < 0 means no clip.
+  clip: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<uniform> tint: Tint;
 
 /// The tent's CDF: 0 below -1, quadratic rise, quadratic shoulder, 1 above 1.
 fn tent_cdf(h: f32) -> f32 {
@@ -114,4 +121,35 @@ fn coverage_at(pos: vec2<f32>) -> f32 {
     return box_axis(p.x - half.x, p.x + half.x) * box_axis(p.y - half.y, p.y + half.y);
   }
   return rounded_box_coverage(p, half, cr);
+}
+
+// One full-screen triangle: the shadow is an area, not a texture, so there is nothing to sample.
+// The vertex shader's NDC is mapped through the pass's viewport, and `coverage_at` reads the
+// resulting device pixel directly.
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var o: VsOut;
+  o.pos = vec4<f32>(pts[vi], 0.0, 1.0);
+  return o;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  let c = tint.clip;
+  if (c.z >= 0.0) {
+    if (in.pos.x < c.x || in.pos.y < c.y || in.pos.x >= c.x + c.z || in.pos.y >= c.y + c.w) {
+      discard;
+    }
+  }
+  let a = coverage_at(in.pos.xy) * tint.color.a;
+  if (a <= 0.0) {
+    discard;
+  }
+  return vec4<f32>(tint.color.r * a, tint.color.g * a, tint.color.b * a, a);
 }
