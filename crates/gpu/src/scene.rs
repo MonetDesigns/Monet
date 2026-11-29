@@ -419,53 +419,32 @@ pub struct ZKey {
     pub child: u16,
 }
 
-/// Identity of one isolated layer in a frame. Groups and masks get one; draws inherit their parent's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LayerId(pub u32);
-
-/// Why a layer exists. Z0 keeps every `GroupNode`/`MaskNode` isolated, matching the old renderer;
-/// later slices may flatten a group that does not need isolation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerReason {
-    Group,
-    Mask,
-}
-
-/// Diagnostics and cache metadata for a layer. Execution follows [`PaintNode`], not this table.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerInfo {
-    pub id: LayerId,
-    pub z: ZKey,
-    pub parent: Option<LayerId>,
-    pub reason: LayerReason,
-    pub opacity: f32,
-    pub blend: BlendMode,
-}
-
-/// One node in the painter's-order tree. `layer` is the innermost isolated layer it draws into.
+/// One node in the painter's-order tree. A group is a `Composite` pass at its own `ZKey`, not a
+/// scene-level isolation layer: its children stay in the same tree and execute in the same tile
+/// command stream, then the group composites once at that Z (the Figma `COMPOSITE_TILE` model).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintNode {
     pub z: ZKey,
-    /// The document node that produced this draw/layer, when the front end recorded it. Hand-built
+    /// The document node that produced this draw/pass, when the front end recorded it. Hand-built
     /// test scenes may leave it `None`; `doc_scene` fills it so a pass can be traced back to the
     /// left-panel layer that owns it.
     pub source: Option<NodeId>,
-    pub layer: Option<LayerId>,
     pub kind: PaintKind,
 }
 
-/// A leaf draw, or an isolated layer with its children. `Item::Group`/`Item::Mask` never appear as
-/// leaves; they become `Layer`/`Mask` so the boundary is explicit.
+/// A leaf draw, or a tile-local composite/mask pass with its children. `Item::Group`/`Item::Mask`
+/// never appear as leaves; they become `Composite`/`Mask` so the pass boundary is explicit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaintKind {
     Draw(Item),
-    Layer(LayerPlan),
+    Composite(CompositePlan),
     Mask(MaskPlan),
 }
 
+/// A group's composite pass: children paint into the current tile's composite target, then the
+/// completed target is multiplied by `opacity` once and source-overed back at this `ZKey`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LayerPlan {
-    pub info: LayerId,
+pub struct CompositePlan {
     pub opacity: f32,
     pub blend: BlendMode,
     pub children: Vec<PaintNode>,
@@ -473,7 +452,6 @@ pub struct LayerPlan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskPlan {
-    pub info: LayerId,
     pub kind: MaskKind,
     pub content: Vec<PaintNode>,
     pub mask: Vec<PaintNode>,
@@ -482,8 +460,6 @@ pub struct MaskPlan {
 #[derive(Default)]
 struct PaintTreeBuilder {
     next_order: u64,
-    next_layer: u32,
-    layers: Vec<LayerInfo>,
 }
 
 impl PaintTreeBuilder {
@@ -493,13 +469,7 @@ impl PaintTreeBuilder {
         ZKey { order, depth, child: u16::try_from(child).unwrap_or(u16::MAX) }
     }
 
-    fn next_layer(&mut self) -> LayerId {
-        let id = LayerId(self.next_layer);
-        self.next_layer += 1;
-        id
-    }
-
-    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16, parent: Option<LayerId>) -> Vec<PaintNode> {
+    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16) -> Vec<PaintNode> {
         items
             .iter()
             .enumerate()
@@ -509,22 +479,11 @@ impl PaintTreeBuilder {
                 let child_depth = depth.saturating_add(1);
                 match item {
                     Item::Group(group) => {
-                        let id = self.next_layer();
-                        self.layers.push(LayerInfo {
-                            id,
-                            z,
-                            parent,
-                            reason: LayerReason::Group,
-                            opacity: group.opacity,
-                            blend: group.blend,
-                        });
-                        let children = self.build(&group.items, &[], child_depth, Some(id));
+                        let children = self.build(&group.items, &[], child_depth);
                         PaintNode {
                             z,
                             source,
-                            layer: Some(id),
-                            kind: PaintKind::Layer(LayerPlan {
-                                info: id,
+                            kind: PaintKind::Composite(CompositePlan {
                                 opacity: group.opacity,
                                 blend: group.blend,
                                 children,
@@ -532,25 +491,15 @@ impl PaintTreeBuilder {
                         }
                     }
                     Item::Mask(mask) => {
-                        let id = self.next_layer();
-                        self.layers.push(LayerInfo {
-                            id,
-                            z,
-                            parent,
-                            reason: LayerReason::Mask,
-                            opacity: 1.0,
-                            blend: BlendMode::Normal,
-                        });
-                        let content = self.build(&mask.content, &[], child_depth, Some(id));
-                        let mask_items = self.build(&mask.mask, &[], child_depth, Some(id));
+                        let content = self.build(&mask.content, &[], child_depth);
+                        let mask_items = self.build(&mask.mask, &[], child_depth);
                         PaintNode {
                             z,
                             source,
-                            layer: Some(id),
-                            kind: PaintKind::Mask(MaskPlan { info: id, kind: mask.kind, content, mask: mask_items }),
+                            kind: PaintKind::Mask(MaskPlan { kind: mask.kind, content, mask: mask_items }),
                         }
                     }
-                    draw => PaintNode { z, source, layer: parent, kind: PaintKind::Draw(draw.clone()) },
+                    draw => PaintNode { z, source, kind: PaintKind::Draw(draw.clone()) },
                 }
             })
             .collect()
@@ -562,10 +511,10 @@ fn items_from_paint_nodes(nodes: &[PaintNode]) -> Vec<Item> {
         .iter()
         .map(|node| match &node.kind {
             PaintKind::Draw(item) => item.clone(),
-            PaintKind::Layer(layer) => Item::Group(GroupNode {
-                items: items_from_paint_nodes(&layer.children),
-                opacity: layer.opacity,
-                blend: layer.blend,
+            PaintKind::Composite(composite) => Item::Group(GroupNode {
+                items: items_from_paint_nodes(&composite.children),
+                opacity: composite.opacity,
+                blend: composite.blend,
             }),
             PaintKind::Mask(mask) => Item::Mask(MaskNode {
                 content: items_from_paint_nodes(&mask.content),
@@ -581,7 +530,7 @@ fn collect_z_keys(nodes: &[PaintNode], out: &mut Vec<ZKey>) {
         out.push(node.z);
         match &node.kind {
             PaintKind::Draw(_) => {}
-            PaintKind::Layer(layer) => collect_z_keys(&layer.children, out),
+            PaintKind::Composite(composite) => collect_z_keys(&composite.children, out),
             PaintKind::Mask(mask) => {
                 collect_z_keys(&mask.content, out);
                 collect_z_keys(&mask.mask, out);
@@ -632,11 +581,9 @@ pub struct Scene {
     pub(crate) item_nodes: Vec<Option<NodeId>>,
     /// The node the front end is currently emitting. `push_*` copies it into `item_nodes`.
     pub(crate) current_node: Option<NodeId>,
-    /// The document Z order, carried explicitly: pre-order keys and isolated layer boundaries.
+    /// The document Z order, carried explicitly: pre-order keys and composite/mask pass boundaries.
     /// `rebuild_paint_tree` fills this from `items`; tile/batch code must preserve it.
     pub root: Vec<PaintNode>,
-    /// Diagnostics/index for `root`; execution must follow the tree, not this table.
-    pub layers: Vec<LayerInfo>,
     unsupported: Vec<Unsupported>,
 }
 
@@ -650,7 +597,6 @@ impl Scene {
             item_nodes: Vec::new(),
             current_node: None,
             root: Vec::new(),
-            layers: Vec::new(),
             unsupported: Vec::new(),
         }
     }
@@ -664,7 +610,6 @@ impl Scene {
             item_nodes: Vec::new(),
             current_node: None,
             root: Vec::new(),
-            layers: Vec::new(),
             unsupported: Vec::new(),
         }
     }
@@ -673,8 +618,7 @@ impl Scene {
     /// sorting happens here.
     pub fn rebuild_paint_tree(&mut self) {
         let mut builder = PaintTreeBuilder::default();
-        self.root = builder.build(&self.items, &self.item_nodes, 0, None);
-        self.layers = builder.layers;
+        self.root = builder.build(&self.items, &self.item_nodes, 0);
     }
 
     /// The old `items` view, reconstructed from the Z tree. Z0 uses this to prove the adapter is a
@@ -1011,9 +955,9 @@ impl Scene {
         count_items(&self.items, &|item| matches!(item, Item::Mask(_)))
     }
 
-    /// Whether a mask run is nested inside a group layer. The renderer prepares group layers
-    /// before mask layers, so such a mask would be skipped; callers must reject the frame (or
-    /// prepare masks in dependency order) instead of drawing a silently empty group.
+    /// Whether a mask run is nested inside a group composite. The renderer prepares group
+    /// composites before mask passes, so such a mask would be skipped; callers must reject the frame
+    /// (or prepare masks in dependency order) instead of drawing a silently empty group.
     pub fn has_mask_in_group(&self) -> bool {
         fn any(items: &[Item]) -> bool {
             items.iter().any(|item| match item {
@@ -1107,8 +1051,8 @@ pub fn is_similarity(m: [f32; 6]) -> bool {
     (lx - ly).abs() <= longest * 1e-3 && (a * c + b * d).abs() <= longest * longest * 1e-3
 }
 
-/// Whether a frame may use layers at all: this milestone draws one flat pass, so a group opacity,
-/// another blend mode, or a mask is a fallback.
+/// Whether a frame may use composite/mask passes at all: this milestone draws one flat pass, so a
+/// group opacity, another blend mode, or a mask is a fallback.
 pub fn flat_compositing(node_opacity: f32, blend: BlendMode, mask: bool) -> bool {
     node_opacity >= 0.999 && matches!(blend, BlendMode::Normal | BlendMode::PassThrough) && !mask
 }
@@ -1166,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn paint_tree_round_trips_items_and_keeps_layer_boundaries() {
+    fn paint_tree_round_trips_items_and_keeps_composite_boundaries() {
         let green = Paint::Solid(Rgba::new(0.2, 0.6, 0.4, 1.0));
         let mut s = Scene::new(100, 100);
         s.push(plain(0.0, 0.0, 10.0, 10.0, green.clone()));
@@ -1193,20 +1137,14 @@ mod tests {
         assert_eq!(order.iter().map(|z| z.order).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
         assert!(order.windows(2).all(|pair| pair[0].order < pair[1].order));
 
-        assert_eq!(s.layers.len(), 2, "the group and its mask are isolated layers");
-        assert_eq!(s.layers[0].reason, LayerReason::Group);
-        assert_eq!(s.layers[0].parent, None);
-        assert_eq!(s.layers[0].opacity, 0.5);
-        assert_eq!(s.layers[0].blend, BlendMode::Multiply);
-        assert_eq!(s.layers[1].reason, LayerReason::Mask);
-        assert_eq!(s.layers[1].parent, Some(s.layers[0].id));
-        assert_eq!(s.layers[1].z.order, 3, "the mask sits inside the group, after its sibling draw");
-
-        // The tree itself, not the diagnostics table, is the authority.
-        let PaintKind::Layer(group_node) = &s.root[1].kind else { panic!("root[1] must be the group layer") };
-        assert_eq!(group_node.info, s.layers[0].id);
+        // The tree is the authority: the group is a composite pass at its Z, and the mask is a
+        // nested pass inside it. There is no separate layer table to fall out of sync.
+        let PaintKind::Composite(group_node) = &s.root[1].kind else { panic!("root[1] must be the group composite") };
+        assert!((group_node.opacity - 0.5).abs() < 1e-4);
+        assert_eq!(group_node.blend, BlendMode::Multiply);
         let PaintKind::Mask(mask_node) = &group_node.children[1].kind else { panic!("the group's second child is the mask") };
-        assert_eq!(mask_node.info, s.layers[1].id);
+        assert_eq!(mask_node.kind, MaskKind::Alpha);
+        assert_eq!(group_node.children[1].z.order, 3, "the mask sits inside the group, after its sibling draw");
     }
 
     #[test]
