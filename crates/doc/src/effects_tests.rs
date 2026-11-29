@@ -151,7 +151,7 @@ fn stacked_layer_effects_reach_together_and_shadows_from_there() {
     let shadow =
         Effect { kind: EffectKind::DropShadow(Shadow { radius: 0.0, offset: (0.0, 50.0), spread: 0.0, ..Shadow::default() }), visible: true };
     n.effects = vec![blur(10.0), shadow];
-    let b = n.grow_by_effects(figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let b = n.grow_by_effects(figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1.0);
     assert_eq!((b.y0, b.y1), (-15.0, 75.0), "{b:?}");
     // Hidden effects reach nowhere.
     n.effects = vec![Effect { visible: false, ..blur(10.0) }];
@@ -166,7 +166,7 @@ fn paint_reach_covers_layer_blur_plus_the_other_effects() {
         Effect { kind: EffectKind::DropShadow(Shadow { radius: 0.0, offset: (0.0, 50.0), spread: 0.0, ..Shadow::default() }), visible: true };
     n.effects = vec![blur(10.0), shadow];
     let b = figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
-    let grown = n.grow_by_effects(b);
+    let grown = n.grow_by_effects(b, 1.0);
     // grow_by_effects 先按 blur(15) 扩散，再叠加 50 的阴影偏移；取 max 会少算那 15。
     assert!(n.paint_reach() >= grown.y1 - b.y1 - 1e-9, "paint_reach={} vs {grown:?}", n.paint_reach());
 }
@@ -176,7 +176,7 @@ fn reaches_too_large_to_add_stay_finite() {
     let mut n = Node::new(NodeId(1), NodeKind::Rectangle, "R", 10.0, 10.0);
     let t = Texture { radius: 1e308, ..Default::default() };
     n.effects = vec![Effect { kind: EffectKind::Texture(t.clone()), visible: true }, Effect { kind: EffectKind::Texture(t), visible: true }];
-    let (reach, b) = (n.paint_reach(), n.grow_by_effects(figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let (reach, b) = (n.paint_reach(), n.grow_by_effects(figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1.0));
     assert!(reach.is_finite() && reach > 1e6, "{reach}");
     assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) && b.width() > 1e6, "{b:?}");
 }

@@ -826,7 +826,10 @@ impl Document {
             return Some(own);
         }
         Some(match (self.children_render_bounds(n, depth + 1), &n.kind) {
-            (Some(kids), NodeKind::Group) => n.grow_by_effects(kids),
+            (Some(kids), NodeKind::Group) => {
+                let [a, b, _, _, _, _] = self.world_transform(id).as_coeffs();
+                n.grow_by_effects(kids, a.hypot(b))
+            }
             (Some(kids), _) => own.union(kids),
             (None, _) => own,
         })

@@ -859,23 +859,26 @@ impl Node {
     /// grown by its strokes and glyphs, then by its effects (see [`Node::grow_by_effects`]).
     pub fn own_paint_bounds(&self, world: Affine) -> figcraft_geom::Rect {
         let o = self.outline_reach();
-        self.grow_by_effects(figcraft_geom::transform_rect_bbox(world, self.local_rect().inflate(o, o)))
+        let [a, b, _, _, _, _] = world.as_coeffs();
+        let scale = a.hypot(b);
+        self.grow_by_effects(figcraft_geom::transform_rect_bbox(world, self.local_rect().inflate(o, o)), scale)
     }
 
     /// Page-space area `b` grown by what this node's visible effects paint around it: blurs all
     /// round, drop shadows towards their offset (in page units, as the renderer draws them), so a
     /// shadow falling down adds room below and none above. Layer blurs spread the layer's own pixels
     /// first, so a shadow is cast from the **blurred** box and reaches the blur's distance further.
-    pub fn grow_by_effects(&self, b: figcraft_geom::Rect) -> figcraft_geom::Rect {
-        let miter = self.spread_miter_reach();
+    pub fn grow_by_effects(&self, b: figcraft_geom::Rect, scale: f64) -> figcraft_geom::Rect {
+        let local = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let miter = self.spread_miter_reach() * local;
         let blurred = {
-            let g = self.layer_effects_reach();
+            let g = self.layer_effects_reach() * local;
             if g.is_finite() && g > 0.0 { b.inflate(g, g) } else { b }
         };
         self.effects.iter().filter(|e| e.visible && !matches!(e.kind, EffectKind::LayerBlur(_))).fold(blurred, |r, e| match &e.kind {
             EffectKind::DropShadow(s) => {
-                let g = s.radius.abs() * 1.5 + s.spread.max(0.0) + miter;
-                let (dx, dy) = s.offset;
+                let g = (s.radius.abs() + s.spread.max(0.0)) * local + miter;
+                let (dx, dy) = (s.offset.0 * local, s.offset.1 * local);
                 if g.is_finite() && dx.is_finite() && dy.is_finite() {
                     r.union(blurred.inflate(g, g) + figcraft_geom::kurbo::Vec2::new(dx, dy))
                 } else {
@@ -883,7 +886,7 @@ impl Node {
                 }
             }
             _ => {
-                let g = e.reach();
+                let g = e.reach() * local;
                 if g.is_finite() && g > 0.0 { r.union(blurred.inflate(g, g)) } else { r }
             }
         })
