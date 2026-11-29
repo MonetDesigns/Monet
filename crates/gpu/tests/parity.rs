@@ -1438,7 +1438,11 @@ fn a_multiply_leaf_falls_back() {
     }
     let scene = doc_scene::build_subtree(&doc, page, &viewport());
     assert!(!scene.is_supported(), "a leaf with its own paint cannot be isolated by this layer path");
-    assert!(scene.unsupported_features().iter().any(|u| u.feature == "blend"));
+    assert!(
+        scene.unsupported_features().iter().any(|u| u.feature == "blend"),
+        "{:?}",
+        scene.unsupported_features()
+    );
 }
 
 #[test]

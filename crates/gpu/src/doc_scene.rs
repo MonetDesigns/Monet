@@ -294,6 +294,16 @@ fn items_contain_mask(items: &[crate::scene::Item]) -> bool {
     })
 }
 
+/// Whether a descendant paints in a blend mode that must see the group's transparent base rather
+/// than the document behind it. Only then does a normal, fully opaque container need isolation;
+/// every other container is just a Z range and draws its children straight into the current target.
+fn subtree_has_blend(doc: &Document, n: &Node) -> bool {
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) {
+        return true;
+    }
+    n.children.iter().copied().any(|id| doc.node(id).is_some_and(|child| child.visible && subtree_has_blend(doc, child)))
+}
+
 /// Draw a group with opacity or a non-normal blend as one isolated layer. Also records why the
 /// group cannot be layered when it cannot, so the whole frame falls back to the CPU.
 #[allow(clippy::too_many_arguments)]
@@ -423,7 +433,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
         scene.unsupported("mask", format!("`{}` is a mask", n.name));
         return;
     }
-    let container = is_container(&n.kind);
+    let container = is_container(&n.kind) && !matches!(n.kind, NodeKind::Page { .. });
     let effects = collect_effects(n);
     if effects.unsupported {
         scene.unsupported("effect", format!("`{}` has a visible effect this build cannot draw", n.name));
@@ -435,12 +445,14 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     let noises = effects.noises;
     let textures = effects.textures;
     let non_normal_blend = !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough);
-    // A group layer is considered once: the capability check is a subtree scan, and asking it
-    // again inside `emit_group_layer` would walk the same children twice. A Normal container with
-    // children isolates them: a child's blend must see the group's transparent base, not the
-    // document behind the group, so it needs the same layer even at alpha one.
+    // A normal, fully opaque container is just a Z range: draw its children straight into the
+    // current target, in document order. It only needs a group base when the group alpha must be
+    // multiplied once, the group itself blends, or a descendant blend has to see the group's
+    // transparent base. Blanket-isolating every container was both wrong for the "same layer,
+    // same batch" model and made every frame allocate a view-sized layer.
+    let needs_group_base = non_normal_blend || subtree_has_blend(doc, n);
     let hidden = n.hides_contents();
-    let needs_layer = container && !hidden && (n.opacity < 0.999 || non_normal_blend || n.isolates_children()) && !can_group_opacity(doc, n);
+    let needs_layer = container && !hidden && (n.opacity < 0.999 || needs_group_base) && !can_group_opacity(doc, n);
     let layerable = needs_layer && can_layer_group(doc, n);
     if non_normal_blend && !layerable {
         scene.unsupported("blend", format!("`{}` blends with {:?}", n.name, n.blend));
@@ -2013,11 +2025,11 @@ mod tests {
     }
 
     #[test]
-    fn a_normal_group_isolates_its_children_even_at_opacity_one() {
+    fn a_normal_opaque_group_draws_children_in_the_same_target() {
         let mut doc = Document::default();
         let page = doc.pages[0];
-        let group = doc.create(page, NodeKind::Group, "Isolated", 0.0, 0.0, 120.0, 120.0).expect("group");
-        for x in [10.0, 50.0] {
+        let group = doc.create(page, NodeKind::Group, "Same batch", 0.0, 0.0, 120.0, 120.0).expect("group");
+        for x in [10.0, 55.0] {
             let id = doc.create(group, NodeKind::Rectangle, "Child", x, 10.0, 40.0, 40.0).expect("child");
             if let Ok(n) = doc.get_mut(id) {
                 n.fills = vec![DocPaint::solid(Color::new(0.2, 0.5, 0.8, 1.0))];
@@ -2028,7 +2040,8 @@ mod tests {
         }
         let scene = build(&doc, page, &view());
         assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
-        assert!(matches!(scene.items.first(), Some(crate::scene::Item::Group(_))), "a Normal group keeps an isolated layer");
+        assert_eq!(scene.group_count(), 0, "a normal opaque group is a Z range, not an isolated layer");
+        assert_eq!(scene.shapes().count(), 2, "both children stay in the same target");
     }
 
     #[test]

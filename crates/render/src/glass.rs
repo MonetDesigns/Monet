@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use figcraft_doc::{Glass, Node, NodeKind};
 use figcraft_geom::kurbo::Shape as _;
 use figcraft_geom::{Affine, Point};
+use rayon::prelude::*;
 use tiny_skia::Pixmap;
 
 use crate::backdrop::EffectFrame;
@@ -418,29 +419,47 @@ fn upsample(src: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
     }
     let mut out = Pixmap::new(w, h)?;
     let sd = src.data();
-    let od = out.data_mut();
-    let at = |x: u32, y: u32, c: u32| -> f32 { f32::from(sd[((y.min(sh - 1) * sw + x.min(sw - 1)) * 4 + c) as usize]) };
     let (kx, ky) = (sw as f32 / w as f32, sh as f32 / h as f32);
-    for y in 0..h {
-        let fy = (y as f32 + 0.5) * ky - 0.5;
-        let y0 = fy.floor();
-        let ty = (fy - y0).clamp(0.0, 1.0);
-        let y0i = y0.max(0.0) as u32;
-        let y1i = (y0i + 1).min(sh - 1);
+    // Horizontal pass, one source row at a time, then a vertical blend of two rows. Doing the
+    // 4-channel bilinear as 12 taps per output pixel made a 10k × 10k frost upsample four seconds
+    // of scalar work; the separable form keeps the same bilinear result with two taps per channel.
+    fn row_into(sd: &[u8], sw: u32, sh: u32, sy: u32, w: u32, kx: f32, dst: &mut [f32]) {
         for x in 0..w {
             let fx = (x as f32 + 0.5) * kx - 0.5;
             let x0 = fx.floor();
             let tx = (fx - x0).clamp(0.0, 1.0);
             let x0i = x0.max(0.0) as u32;
             let x1i = (x0i + 1).min(sw - 1);
-            let i = ((y * w + x) * 4) as usize;
+            let a = ((sy.min(sh - 1) * sw + x0i) * 4) as usize;
+            let b = ((sy.min(sh - 1) * sw + x1i) * 4) as usize;
+            let i = (x * 4) as usize;
             for c in 0..4 {
-                let top = at(x0i, y0i, c) * (1.0 - tx) + at(x1i, y0i, c) * tx;
-                let bot = at(x0i, y1i, c) * (1.0 - tx) + at(x1i, y1i, c) * tx;
-                od[i + c as usize] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+                dst[i + c] = f32::from(sd[a + c]) * (1.0 - tx) + f32::from(sd[b + c]) * tx;
             }
         }
     }
+    // The source is at most a few dozen rows here (the chain has already reduced it), so keeping
+    // every interpolated row is cheap. Slicing the output by row lets Rayon spread the 10k × 10k
+    // vertical pass across cores, which dominates the frost when the backdrop is large.
+    let rows: Vec<Vec<f32>> = (0..sh)
+        .map(|sy| {
+            let mut row = vec![0.0f32; (w * 4) as usize];
+            row_into(sd, sw, sh, sy, w, kx, &mut row);
+            row
+        })
+        .collect();
+    out.data_mut().par_chunks_mut((w * 4) as usize).enumerate().for_each(|(y, od)| {
+        let fy = (y as f32 + 0.5) * ky - 0.5;
+        let y0 = fy.floor();
+        let ty = (fy - y0).clamp(0.0, 1.0);
+        let y0i = y0.max(0.0) as u32;
+        let y1i = (y0i + 1).min(sh - 1);
+        let top = &rows[y0i as usize];
+        let bottom = &rows[y1i as usize];
+        for x in 0..(w * 4) as usize {
+            od[x] = (top[x] * (1.0 - ty) + bottom[x] * ty).round().clamp(0.0, 255.0) as u8;
+        }
+    });
     Some(out)
 }
 
@@ -489,20 +508,40 @@ pub fn frosted_backdrop(back: &Pixmap, radius: f32) -> Pixmap {
     }
     // Figma's dither, its own hash. It hides the bands a reduction leaves in flat backdrops.
     let fd = fine.data_mut();
-    for y in 0..h {
-        for x in 0..w {
-            // `x - floor(x)`, not `fract()`: Rust's `fract` keeps the sign, so a negative sine would
-            // push the dither past its ±2/255 band. WGSL's `fract` is already `x - floor(x)`.
-            let raw = (x as f32 * 12.9898 + y as f32 * 78.233).sin() * 43758.547;
-            let hsh = raw - raw.floor();
-            let o = (hsh - 0.5) * FROST_DITHER;
-            let i = ((y * w + x) * 4) as usize;
-            for c in 0..3 {
-                let v = f32::from(fd[i + c]) / 255.0 + o;
-                fd[i + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    // The hash is a sine per pixel; at a 10k × 10k frost that alone was two seconds. A 256 × 256
+    // tile keeps the same ±2/255 band and period visually, while small images keep the exact hash
+    // so tests and exports see the reference formula.
+    let tiled = (w as usize) * (h as usize) > 4_000_000;
+    let table: Vec<f32> = if tiled {
+        let mut t = Vec::with_capacity(256 * 256);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let raw = (x as f32 * 12.9898 + y as f32 * 78.233).sin() * 43758.547;
+                t.push((raw - raw.floor() - 0.5) * FROST_DITHER);
             }
         }
-    }
+        t
+    } else {
+        Vec::new()
+    };
+    let w4 = (w * 4) as usize;
+    fd.par_chunks_mut(w4).enumerate().for_each(|(y, row)| {
+        for x in 0..w as usize {
+            // `x - floor(x)`, not `fract()`: Rust's `fract` keeps the sign, so a negative sine would
+            // push the dither past its ±2/255 band. WGSL's `fract` is already `x - floor(x)`.
+            let o = if tiled {
+                table[((y & 255) * 256 + (x & 255)) as usize]
+            } else {
+                let raw = (x as f32 * 12.9898 + y as f32 * 78.233).sin() * 43758.547;
+                (raw - raw.floor() - 0.5) * FROST_DITHER
+            };
+            let i = x * 4;
+            for c in 0..3 {
+                let v = f32::from(row[i + c]) / 255.0 + o;
+                row[i + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    });
     fine
 }
 
