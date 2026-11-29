@@ -148,6 +148,64 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
+/// The weights one tent pass applies along a row: `r + 1 - |i|` for `i` in `-r..=r`, so the divisor
+/// is `(r + 1)^2` and everything stays integer. Samples past an end are dropped (zero padding), the
+/// same convention `box_blur_row` uses.
+fn tent_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize) {
+    if r == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let w = src.len();
+    let norm = ((r + 1) * (r + 1)) as u32;
+    for (x, d) in dst.iter_mut().enumerate() {
+        let mut acc = [0u32; 4];
+        let lo = x.saturating_sub(r);
+        let hi = (x + r).min(w - 1);
+        for sx in lo..=hi {
+            let d = (sx as isize - x as isize).unsigned_abs();
+            let k = (r + 1 - d) as u32;
+            let p = src[sx];
+            acc[0] += k * u32::from(p[0]);
+            acc[1] += k * u32::from(p[1]);
+            acc[2] += k * u32::from(p[2]);
+            acc[3] += k * u32::from(p[3]);
+        }
+        *d = acc.map(|a| (a / norm) as u8);
+    }
+}
+
+fn tent_blur_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, r: usize) {
+    for (s, d) in src.chunks(w.max(1)).zip(dst.chunks_mut(w.max(1))) {
+        tent_blur_row(s, d, r);
+    }
+}
+
+/// Figma's blur: one tent convolution per axis, radius `2 sigma` pixels.
+///
+/// The Figma shader (`RoundedRectangleBlur` in its wasm) convolves with `max(0, 1 - |h|)` in units
+/// of the blur radius, and the document's `sigma` is `radius / 2` — so the discrete radius here is
+/// `2 sigma`. Kept separate from [`blur`] until the GPU path switches over; `blur` is what every
+/// caller and parity test still uses.
+pub fn tent_blur(p: &mut Pixmap, sigma: f64) {
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return;
+    }
+    let sigma = sigma.min(MAX_SIGMA);
+    let r = (sigma * 2.0).round() as usize;
+    if r == 0 {
+        return;
+    }
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let n = p.data().len() / 4;
+    let mut a = vec![[0u8; 4]; n];
+    let mut b = vec![[0u8; 4]; n];
+    tent_blur_rows(p.data().as_chunks::<4>().0, &mut a, w, r);
+    transpose(&a, &mut b, w, h);
+    tent_blur_rows(&b, &mut a, h, r);
+    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+}
+
 /// For each `x`, the largest (`grow`) or smallest value of `src` over `x - r ..= x + r` (clipped
 /// to its ends) into `out`, in constant time per value whatever `r` (van Herk / Gil-Werman: the
 /// window spans at most two blocks of `2r + 1`, from the running extremes within each block).
@@ -510,6 +568,18 @@ mod tests {
         morph(&mut p, -2);
         let count = p.data().as_chunks::<4>().0.iter().filter(|c| c[3] == 255).count();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_tent_pass_falls_off_linearly() {
+        let src = vec![[0u8, 0, 0, 255]; 5];
+        let mut dst = vec![[0u8; 4]; 5];
+        tent_blur_row(&src, &mut dst, 1);
+        // r = 1: [2, 1] / 4 at the left end (the sample past it is dropped), [1, 2, 1] / 4 inside.
+        assert_eq!(dst[0][3], 191, "a dropped sample dims the end, exactly like box_blur_row");
+        assert_eq!(dst[1][3], 255);
+        assert_eq!(dst[2][3], 255);
+        assert_eq!(dst[4][3], 191);
     }
 
     #[test]
