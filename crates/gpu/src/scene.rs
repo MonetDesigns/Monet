@@ -880,6 +880,18 @@ pub struct Scene {
     /// The document Z order, carried explicitly: pre-order keys and composite/mask pass boundaries.
     /// `rebuild_paint_tree` fills this from `items`; tile/batch code must preserve it.
     pub root: Vec<PaintNode>,
+    /// Non-zero when this scene is a **tile**: it carries that many pixels of its neighbours around
+    /// the visible frame. Effects that read the frame's own pixels (backdrop, glass frost,
+    /// progressive blur) may then reach that far past the tile edge; a shadow or a layer blur
+    /// rebuilds its caster's silhouette instead, so it is bounded by [`Self::frame`].
+    pub tile_bleed: u32,
+    /// Where this scene's top-left pixel sits in the frame it was cropped from, in device pixels.
+    /// Zero for a whole frame. A tile's shadows bound their targets to the frame through this, so a
+    /// tile edge is never a reason for a shadow to stop — but the frame's own edge still is, exactly
+    /// as it is in the whole-frame render.
+    pub tile_window: [i32; 2],
+    /// The size of the frame this scene is a window into; `(width, height)` for a whole frame.
+    pub frame: [u32; 2],
     unsupported: Vec<Unsupported>,
 }
 
@@ -893,12 +905,27 @@ impl Scene {
             item_nodes: Vec::new(),
             current_node: None,
             root: Vec::new(),
+            tile_bleed: 0,
+            tile_window: [0, 0],
+            frame: [width, height],
             unsupported: Vec::new(),
         }
     }
 
     pub fn with_clear(width: u32, height: u32, clear: Rgba) -> Self {
-        Self { width, height, clear, items: Vec::new(), item_nodes: Vec::new(), current_node: None, root: Vec::new(), unsupported: Vec::new() }
+        Self {
+            width,
+            height,
+            clear,
+            items: Vec::new(),
+            item_nodes: Vec::new(),
+            current_node: None,
+            root: Vec::new(),
+            tile_bleed: 0,
+            tile_window: [0, 0],
+            frame: [width, height],
+            unsupported: Vec::new(),
+        }
     }
 
     /// Rebuild the explicit Z tree from `items`. The order is the document/layer-list order; no
@@ -928,6 +955,9 @@ impl Scene {
             item_nodes: Vec::with_capacity(self.item_nodes.len()),
             current_node: self.current_node,
             root: Vec::new(),
+            tile_bleed: self.tile_bleed,
+            tile_window: [self.tile_window[0] + x as i32, self.tile_window[1] + y as i32],
+            frame: self.frame,
             unsupported: self.unsupported.clone(),
         };
         for (item, node) in self.items.iter().zip(&self.item_nodes) {
@@ -1316,6 +1346,46 @@ impl Scene {
         count_items(&self.items, &|item| {
             matches!(item, Item::Shadow(_) | Item::Blur(_) | Item::ProgressiveBlur(_) | Item::Backdrop(_) | Item::Noise(_) | Item::Texture(_))
         }) > 0
+    }
+
+    /// Why this frame cannot be drawn as tiles that overlap by `bleed` device pixels, if it cannot.
+    ///
+    /// A shadow or a layer blur builds its caster's silhouette itself, so it reads nothing outside
+    /// the tile: a tile may lose the caster and still cast the shadow that lands in it. Noise and
+    /// texture are procedural for the same reason. Backdrop, glass frost and progressive blur read
+    /// the frame's own pixels up to `2 sigma + 1` around their box; a tile carries only `bleed` extra
+    /// pixels, so a wider reach would read the neighbouring tile's content as if it were this one's.
+    /// Refusing with the needed bleed beats a seam the caller cannot see.
+    pub fn tile_unsafe_reason(&self, bleed: u32) -> Option<String> {
+        fn walk(items: &[Item], worst: &mut Option<(&'static str, f32)>) {
+            for item in items {
+                let entry = match item {
+                    Item::Backdrop(node) => Some(("backdrop", node.sigma)),
+                    Item::Glass(node) => Some(("glass-frost", node.frost_sigma)),
+                    Item::ProgressiveBlur(node) => Some(("progressive-blur", node.s0.max(node.s1))),
+                    _ => None,
+                };
+                if let Some((feature, sigma)) = entry {
+                    let reach = 2.0 * sigma.max(0.0) + 1.0;
+                    if worst.is_none_or(|(_, seen)| reach > seen) {
+                        *worst = Some((feature, reach));
+                    }
+                }
+                match item {
+                    Item::Group(group) => walk(&group.items, worst),
+                    Item::Mask(mask) => {
+                        walk(&mask.content, worst);
+                        walk(&mask.mask, worst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut worst = None;
+        walk(&self.items, &mut worst);
+        let (feature, reach) = worst?;
+        let needed = reach.ceil() as u32;
+        (needed > bleed).then(|| format!("{feature} reads {needed} px around its box but tiles only overlap by {bleed}"))
     }
 
     /// Record a feature this frame uses that this milestone cannot draw.

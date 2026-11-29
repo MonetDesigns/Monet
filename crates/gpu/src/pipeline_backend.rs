@@ -109,12 +109,18 @@ impl GpuBackend {
             let features: Vec<String> = full.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
             return Err(PipelineError::Unsupported(features.join(", ")));
         }
-        if full.has_tile_unsafe_effects() {
-            return Err(PipelineError::Unsupported("tiled-effect: effects read across tile bounds".into()));
+        // Shadows and layer blurs build their own silhouettes, so they tile; the effects that read
+        // the frame's pixels are allowed exactly as far as the overlap reaches.
+        if let Some(reason) = full.tile_unsafe_reason(plan.bleed) {
+            return Err(PipelineError::Unsupported(format!("tiled-effect: {reason}")));
         }
         let mut stats = RenderStats { build: full_build, tiles_total: plan.tiles.len() as u32, ..RenderStats::default() };
         let mut image = vec![0u8; (plan.width as usize) * (plan.height as usize) * 4];
         let mut tiles = Vec::with_capacity(plan.tiles.len());
+
+        // Every tile is a crop of the one scene. The crops are encoded together and submitted once:
+        // a submit per tile paid a fence wait per tile and made the queue the unit of cost.
+        let mut crops = Vec::with_capacity(plan.tiles.len());
         for key in &plan.tiles {
             let rect = key.rect(plan.width, plan.height);
             if rect.width == 0 || rect.height == 0 {
@@ -126,17 +132,27 @@ impl GpuBackend {
             let ex1 = (rect.x + rect.width + bleed).min(plan.width);
             let ey1 = (rect.y + rect.height + bleed).min(plan.height);
             let (ew, eh) = (ex1 - ex0, ey1 - ey0);
-            let scene = full.cropped(ex0, ey0, ew, eh);
+            let mut scene = full.cropped(ex0, ey0, ew, eh);
+            // `cropped` records where the tile sits in the frame; the tile's own bleed says how far
+            // a frame-reading effect may reach past its edge.
+            scene.tile_bleed = bleed;
+            crops.push((*key, rect, ex0, ey0, ew, eh, scene));
+        }
+        for (_, _, _, _, _, _, scene) in &crops {
             if !scene.is_supported() {
                 let features: Vec<String> = scene.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
                 return Err(PipelineError::Unsupported(features.join(", ")));
             }
-            let render_started = Instant::now();
-            let pixels = self.renderer.render(&scene).map_err(Self::map_error)?;
-            stats.render += render_started.elapsed();
-            stats.tiles_drawn += 1;
-            stats.submits += 1;
+        }
+        let render_started = Instant::now();
+        let scenes: Vec<&crate::scene::Scene> = crops.iter().map(|crop| &crop.6).collect();
+        let rendered = self.renderer.render_batch(&scenes).map_err(Self::map_error)?;
+        stats.render = render_started.elapsed();
+        stats.submits = 1;
+        stats.tiles_drawn = crops.len() as u32;
 
+        for ((key, rect, ex0, ey0, ew, _eh, _), pixels) in crops.iter().zip(rendered) {
+            let (rect, ex0, ey0, ew) = (*rect, *ex0, *ey0, *ew);
             let crop_x = (rect.x - ex0) as usize;
             let crop_y = (rect.y - ey0) as usize;
             let mut tile_data = vec![0u8; (rect.width as usize) * (rect.height as usize) * 4];
@@ -169,7 +185,9 @@ fn scope_tag(scope: &RenderScope) -> u64 {
         RenderScope::Page(id) => id.0,
         RenderScope::Node(id) => id.0 ^ 0x9E37_79B9_7F4A_7C15,
         RenderScope::Selection(ids) => ids.iter().fold(0xC2B2_AE3D_27D4_EB4F, |h, id| h.rotate_left(7) ^ id.0),
-        RenderScope::Region(rect) => rect.x0.to_bits() ^ rect.y0.to_bits().rotate_left(13) ^ rect.x1.to_bits().rotate_left(29) ^ rect.y1.to_bits().rotate_left(47),
+        RenderScope::Region(rect) => {
+            rect.x0.to_bits() ^ rect.y0.to_bits().rotate_left(13) ^ rect.x1.to_bits().rotate_left(29) ^ rect.y1.to_bits().rotate_left(47)
+        }
     }
 }
 

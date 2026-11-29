@@ -355,7 +355,7 @@ fn remap_shadow_instance(inst: &mut GpuInstance, origin: [f32; 2], scale: f32) {
 /// cost hundreds of MiB even when each caster was a small card. A kernel wider than the frame is
 /// rendered at a coarser target scale (sigma stays at most `MAX_BLUR_SIGMA` target pixels), which is
 /// the GPU equivalent of the CPU's low-resolution frost: the blur is smooth, the memory is bounded.
-fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance], cover: &mut [GpuInstance], frame: [u32; 2]) {
+fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance], cover: &mut [GpuInstance], window: [i32; 2], whole: [u32; 2]) {
     for plan in plans.iter_mut() {
         let mut box_ = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         for inst in &instances[plan.first as usize..(plan.first + plan.count) as usize] {
@@ -379,10 +379,16 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         }
         // The tent reads its radius outward: `2 sigma` in frame pixels, at any target scale.
         let reach = 2.0 * plan.sigma.max(0.0) + 1.0;
-        let mut x0 = (box_[0] - reach).floor().max(0.0);
-        let mut y0 = (box_[1] - reach).floor().max(0.0);
-        let mut x1 = (box_[2] + reach).ceil().min(frame[0] as f32);
-        let mut y1 = (box_[3] + reach).ceil().min(frame[1] as f32);
+        // The support may run past the *tile* — a shadow crossing a tile edge has to be built from
+        // the shape, not from the tile's pixels — but never past the *frame*: that is where the
+        // whole-frame render stops too, and a tile that reached further would draw a better shadow
+        // than the frame it is a piece of, which is exactly the seam this is meant to remove.
+        let (lo_x, lo_y) = (-(window[0] as f32), -(window[1] as f32));
+        let (hi_x, hi_y) = (whole[0] as f32 - window[0] as f32, whole[1] as f32 - window[1] as f32);
+        let mut x0 = (box_[0] - reach).floor().max(lo_x);
+        let mut y0 = (box_[1] - reach).floor().max(lo_y);
+        let mut x1 = (box_[2] + reach).ceil().min(hi_x);
+        let mut y1 = (box_[3] + reach).ceil().min(hi_y);
         if !plan.clip.is_none() {
             let c = plan.clip.0;
             x0 = x0.max(c[0].floor());
@@ -411,6 +417,16 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         // A normal shadow is bounded to its caster; at extreme zoom a caster can itself cover the
         // frame. Keep the target at most 2048 pixels on either axis.
         scale = scale.max((bw / 2048.0).ceil()).max((bh / 2048.0).ceil()).max(1.0);
+        // Put the target's origin on its own texel grid. At half scale a target that starts at an
+        // odd device pixel samples halfway between the whole frame's texels, which moves a shadow's
+        // edge by a pixel (and up to 30 levels at a cover cut) just because it was rendered in a
+        // tile. Snapping costs at most one texel of margin.
+        let (sx, sy) = ((x0 / scale).floor() * scale, (y0 / scale).floor() * scale);
+        if sx != x0 || sy != y0 {
+            x0 = sx;
+            y0 = sy;
+        }
+        let (bw, bh) = (x1 - x0, y1 - y0);
         let tw = ((bw / scale).ceil() as u32).max(1);
         let th = ((bh / scale).ceil() as u32).max(1);
         let origin = [x0, y0];
@@ -434,7 +450,6 @@ fn prepare_shadow_plans(plans: &mut [ShadowPlan], instances: &mut [GpuInstance],
         }
     }
 }
-
 
 ///
 /// The textures and bind groups one shadow needs for a frame.
@@ -948,6 +963,15 @@ impl Profile {
     }
 }
 
+/// One encoded frame waiting for the batch's single queue submit, plus the buffer its copy lands in.
+struct Frame {
+    encoder: wgpu::CommandEncoder,
+    readback: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded: u32,
+}
+
 struct Target {
     width: u32,
     height: u32,
@@ -1377,7 +1401,8 @@ impl Renderer {
             ],
         });
         let noise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("noise"),            entries: &[wgpu::BindGroupLayoutEntry {
+            label: Some("noise"),
+            entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
@@ -2028,7 +2053,7 @@ impl Renderer {
 
         let tint = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow tint"),
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2061,6 +2086,13 @@ impl Renderer {
             grad[1],
             grad[2],
             grad[3],
+            // Where the target lands in the frame: the composite maps its own pixels into it instead
+            // of moving a viewport there, because a tile's support starts at negative coordinates
+            // and some backends refuse a viewport that begins left of the target.
+            plan.bounds[0],
+            plan.bounds[1],
+            plan.target[0] as f32 * plan.scale,
+            plan.target[1] as f32 * plan.scale,
         ];
         self.queue.write_buffer(&tint, 0, bytemuck::cast_slice(&tint_values));
         let draw_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2358,7 +2390,16 @@ impl Renderer {
             layout: &self.backdrop_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pong_view) }],
         });
-        Some(BackdropResources { _ping: ping, ping_view, _pong: pong, pong_view, blur_binds, blur_compute_binds, _blur_params: blur_params, draw_bind })
+        Some(BackdropResources {
+            _ping: ping,
+            ping_view,
+            _pong: pong,
+            pong_view,
+            blur_binds,
+            blur_compute_binds,
+            _blur_params: blur_params,
+            draw_bind,
+        })
     }
 
     /// The uniform and bind group for one glass pane over an already-blurred backdrop.
@@ -2863,6 +2904,32 @@ impl Renderer {
 
     /// Draw `scene` and read it back as premultiplied RGBA8, `width * height * 4` bytes.
     pub fn render(&mut self, scene: &Scene) -> Result<Vec<u8>, RenderError> {
+        let mut out = self.render_batch(&[scene])?;
+        Ok(out.pop().expect("render draws exactly one frame"))
+    }
+
+    /// Draw every scene and read them all back, with **one** queue submit: tiles are frames of the
+    /// same picture, and submitting each one separately paid a fence wait and a queue round trip per
+    /// tile. The command buffers are submitted in order, so a tile may reuse the frame target — its
+    /// copy is recorded before the next tile's first pass.
+    pub fn render_batch(&mut self, scenes: &[&Scene]) -> Result<Vec<Vec<u8>>, RenderError> {
+        if scenes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut frames = Vec::with_capacity(scenes.len());
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for scene in scenes {
+            if let Err(error) = self.encode_frame(scene, &mut frames) {
+                let _ = pollster::block_on(scope.pop());
+                return Err(error);
+            }
+        }
+        self.submit_frames(frames, scope)
+    }
+
+    /// Encode one scene into its own command buffer and append it to `frames`. Nothing is submitted
+    /// here: [`Self::submit_frames`] owns the single submit and the readback of the whole batch.
+    fn encode_frame(&mut self, scene: &Scene, frames: &mut Vec<Frame>) -> Result<(), RenderError> {
         if !scene.is_supported() {
             return Err(RenderError::Unsupported(scene.unsupported_features().to_vec()));
         }
@@ -2874,10 +2941,18 @@ impl Renderer {
             return Err(RenderError::Size(format!("{w}×{h} is past the device's {}-pixel side", self.max_side)));
         }
 
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-
+        // A batch is one submit for many frames, and `queue.write_buffer` takes effect at submit
+        // time — so a shared buffer written once per frame would hold the *last* frame's data when
+        // the first one draws. A batch therefore gives each frame its own globals, instance and mesh
+        // buffers; a single frame keeps reusing the cached ones.
+        let batch = !frames.is_empty();
         let globals = [w as f32, h as f32, 0.0, 0.0];
-        self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals));
+        let bind_globals = if batch {
+            self.globals_bind(w as f32, h as f32, [0.0, 0.0])
+        } else {
+            self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals));
+            self.bind_globals.clone()
+        };
 
         let mut list = CommandList::default();
         let cmds = list.build(&scene.items);
@@ -2897,7 +2972,7 @@ impl Renderer {
             glasses,
         } = list;
 
-        prepare_shadow_plans(&mut shadow_plans, &mut shadow_instances, &mut cover_instances, [w, h]);
+        prepare_shadow_plans(&mut shadow_plans, &mut shadow_instances, &mut cover_instances, scene.tile_window, scene.frame);
 
         let unsupported = |feature: &'static str, detail: String| RenderError::Unsupported(vec![crate::scene::Unsupported { feature, detail }]);
 
@@ -2928,10 +3003,7 @@ impl Renderer {
         // Failing here lets the caller fall back to the CPU instead of hitting a device OOM.
         let layer_bytes = u64::from(w) * u64::from(h) * 4;
         let fixed_layers = (groups.len() as u64) * 5 + (masks.len() as u64) * 10 + (progressive_plans.len() as u64) * 13;
-        let shadow_bytes: u64 = shadow_plans
-            .iter()
-            .map(|plan| u64::from(plan.target[0]) * u64::from(plan.target[1]) * 4 * 9)
-            .sum();
+        let shadow_bytes: u64 = shadow_plans.iter().map(|plan| u64::from(plan.target[0]) * u64::from(plan.target[1]) * 4 * 9).sum();
         let offscreen = layer_bytes.saturating_mul(fixed_layers).saturating_add(shadow_bytes);
         if offscreen > MAX_OFFSCREEN_BYTES {
             return Err(unsupported(
@@ -2948,25 +3020,47 @@ impl Renderer {
         let bytes: Vec<u8> =
             if instances.is_empty() { bytemuck::bytes_of(&GpuInstance::zeroed()).to_vec() } else { bytemuck::cast_slice(&instances).to_vec() };
         let need = bytes.len() as u64;
-        if self.instances.as_ref().is_none_or(|(_, _, cap)| *cap < need) {
+        let (owned, bind) = if batch {
             let size = need.next_power_of_two().max(256);
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
+                label: Some("instances (batch)"),
                 size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            self.queue.write_buffer(&buffer, 0, &bytes);
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("instances"),
+                label: Some("instances (batch)"),
                 layout: &self.instances_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
             });
-            self.instances = Some((buffer, bind, size));
-        }
-        let Some((buffer, bind, _)) = self.instances.as_ref() else {
-            return Err(RenderError::Device("the instance buffer was not created".into()));
+            (buffer, bind)
+        } else {
+            if self.instances.as_ref().is_none_or(|(_, _, cap)| *cap < need) {
+                let size = need.next_power_of_two().max(256);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("instances"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("instances"),
+                    layout: &self.instances_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                });
+                self.instances = Some((buffer, bind, size));
+            }
+            let Some((buffer, bind, _)) = self.instances.as_ref() else {
+                return Err(RenderError::Device("the instance buffer was not created".into()));
+            };
+            self.queue.write_buffer(buffer, 0, &bytes);
+            (buffer.clone(), bind.clone())
         };
-        self.queue.write_buffer(buffer, 0, &bytes);
+        // A batch's buffer is not cached on the renderer, so hold it here: the bind group keeps the
+        // GPU resource alive on its own, but saying so explicitly beats relying on it.
+        let _owned = owned;
+        let bind = &bind;
 
         // Shadow silhouettes get their own instance buffer; the main one holds the frame's shapes.
         let shadow_bind: Option<(wgpu::Buffer, wgpu::BindGroup)> = if shadow_plans.is_empty() && progressive_plans.is_empty() {
@@ -3021,41 +3115,70 @@ impl Renderer {
         let noise_binds: Vec<(wgpu::Buffer, wgpu::BindGroup)> = noise_plans.iter().map(|plan| self.noise_resources(plan)).collect();
         let texture_binds: Vec<(wgpu::Buffer, wgpu::BindGroup)> = texture_plans.iter().map(|plan| self.texture_resources(plan)).collect();
 
-        // Mesh buffers: one vertex buffer and one index buffer for the whole frame.
-        if !verts.is_empty() {
+        // Mesh buffers: one vertex buffer and one index buffer for the whole frame (fresh ones per
+        // frame in a batch, like the instance buffer above).
+        let mesh_verts: Option<wgpu::Buffer> = if verts.is_empty() {
+            None
+        } else {
             let bytes = bytemuck::cast_slice(&verts).to_vec();
             let need = bytes.len() as u64;
-            if self.mesh_verts.as_ref().is_none_or(|(_, cap)| *cap < need) {
-                let size = need.next_power_of_two().max(256);
-                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mesh vertices"),
+            let size = need.next_power_of_two().max(256);
+            let buffer = if batch {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mesh vertices (batch)"),
                     size,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
-                self.mesh_verts = Some((buffer, size));
-            }
-            if let Some((buffer, _)) = self.mesh_verts.as_ref() {
-                self.queue.write_buffer(buffer, 0, &bytes);
-            }
-        }
-        if !indices.is_empty() {
+                })
+            } else {
+                if self.mesh_verts.as_ref().is_none_or(|(_, cap)| *cap < need) {
+                    let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mesh vertices"),
+                        size,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.mesh_verts = Some((buffer, size));
+                }
+                let Some((buffer, _)) = self.mesh_verts.as_ref() else {
+                    return Err(RenderError::Device("the mesh vertex buffer was not created".into()));
+                };
+                buffer.clone()
+            };
+            self.queue.write_buffer(&buffer, 0, &bytes);
+            Some(buffer)
+        };
+        let mesh_indices: Option<wgpu::Buffer> = if indices.is_empty() {
+            None
+        } else {
             let bytes = bytemuck::cast_slice(&indices).to_vec();
             let need = bytes.len() as u64;
-            if self.mesh_indices.as_ref().is_none_or(|(_, cap)| *cap < need) {
-                let size = need.next_power_of_two().max(256);
-                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mesh indices"),
+            let size = need.next_power_of_two().max(256);
+            let buffer = if batch {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mesh indices (batch)"),
                     size,
                     usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
-                self.mesh_indices = Some((buffer, size));
-            }
-            if let Some((buffer, _)) = self.mesh_indices.as_ref() {
-                self.queue.write_buffer(buffer, 0, &bytes);
-            }
-        }
+                })
+            } else {
+                if self.mesh_indices.as_ref().is_none_or(|(_, cap)| *cap < need) {
+                    let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mesh indices"),
+                        size,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.mesh_indices = Some((buffer, size));
+                }
+                let Some((buffer, _)) = self.mesh_indices.as_ref() else {
+                    return Err(RenderError::Device("the mesh index buffer was not created".into()));
+                };
+                buffer.clone()
+            };
+            self.queue.write_buffer(&buffer, 0, &bytes);
+            Some(buffer)
+        };
 
         // Mesh paint records: one storage record per mesh draw, shared by the whole frame. At
         // least one record because an empty storage binding is not portable.
@@ -3065,32 +3188,60 @@ impl Renderer {
             bytemuck::cast_slice(&mesh_paint_records).to_vec()
         };
         let paint_need = paint_bytes.len() as u64;
-        if self.mesh_paints.as_ref().is_none_or(|(_, _, cap)| *cap < paint_need) {
+        let mesh_paint_bind: wgpu::BindGroup = if batch {
             let size = paint_need.next_power_of_two().max(256);
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mesh paints"),
+                label: Some("mesh paints (batch)"),
                 size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mesh paints"),
+            self.queue.write_buffer(&buffer, 0, &paint_bytes);
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mesh paints (batch)"),
                 layout: &self.mesh_paints_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
-            });
-            self.mesh_paints = Some((buffer, bind, size));
-        }
-        if let Some((buffer, _, _)) = self.mesh_paints.as_ref() {
+            })
+        } else {
+            if self.mesh_paints.as_ref().is_none_or(|(_, _, cap)| *cap < paint_need) {
+                let size = paint_need.next_power_of_two().max(256);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mesh paints"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mesh paints"),
+                    layout: &self.mesh_paints_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                });
+                self.mesh_paints = Some((buffer, bind, size));
+            }
+            let Some((buffer, bind, _)) = self.mesh_paints.as_ref() else {
+                return Err(RenderError::Device("the mesh paint buffer was not created".into()));
+            };
             self.queue.write_buffer(buffer, 0, &paint_bytes);
-        }
-        let Some((_, mesh_paint_bind, _)) = self.mesh_paints.as_ref() else {
-            return Err(RenderError::Device("the mesh paint buffer was not created".into()));
+            bind.clone()
         };
+        let mesh_paint_bind = &mesh_paint_bind;
 
         let unpadded = w * 4;
         let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let Some(target) = self.target.as_ref() else {
             return Err(RenderError::Device("the render target was not created".into()));
+        };
+        // The first frame of a batch reuses the frame's own readback buffer; every later frame needs
+        // its own, because all the copies are recorded before the batch's single submit runs them.
+        let readback = if frames.is_empty() {
+            target.readback.clone()
+        } else {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback (batch)"),
+                size: u64::from(padded) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
         };
 
         let clear = scene.clear;
@@ -3156,7 +3307,8 @@ impl Renderer {
                     if compute {
                         let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
                         let (gx, gy) = if k == 0 { (tw.div_ceil(256), th) } else { (th.div_ceil(256), tw) };
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shadow blur"), timestamp_writes: None });
+                        let mut pass =
+                            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shadow blur"), timestamp_writes: None });
                         pass.set_pipeline(&self.blur_compute);
                         pass.set_bind_group(0, blur_bind, &[]);
                         pass.dispatch_workgroups(gx, gy, 1);
@@ -3199,7 +3351,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_globals, &[]);
+                pass.set_bind_group(0, &bind_globals, &[]);
                 pass.set_bind_group(1, bind_shadow, &[]);
                 pass.draw(0..6, plan.first..plan.first + 1);
                 drop(pass);
@@ -3236,11 +3388,7 @@ impl Renderer {
         let mut mask_resources: Vec<Option<MaskResources>> = (0..masks.len()).map(|_| None).collect();
         for index in (0..groups.len()).rev() {
             let plan = &groups[index];
-            let bounds = if plan.can_use_bounds() {
-                group_target_rect(plan.bounds, (w, h), self.max_side)
-            } else {
-                None
-            };
+            let bounds = if plan.can_use_bounds() { group_target_rect(plan.bounds, (w, h), self.max_side) } else { None };
             let (target_w, target_h, dst, target_origin) = match bounds {
                 Some((dst, width, height)) => (width, height, dst, [dst[0], dst[1]]),
                 None => (w, h, [0.0, 0.0, w as f32, h as f32], [0.0, 0.0]),
@@ -3316,7 +3464,7 @@ impl Renderer {
                     &texture_binds,
                     &group_resources,
                     &mask_resources,
-                    &self.bind_globals,
+                    &bind_globals,
                     bind,
                     shadow_bind.as_ref().map(|(_, bind)| bind),
                     mesh_paint_bind,
@@ -3370,7 +3518,8 @@ impl Renderer {
                         if compute {
                             let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
                             let (gx, gy) = if k == 0 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
-                            let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass frost"), timestamp_writes: None });
+                            let mut blur_pass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass frost"), timestamp_writes: None });
                             blur_pass.set_pipeline(&self.blur_compute);
                             blur_pass.set_bind_group(0, blur_bind, &[]);
                             blur_pass.dispatch_workgroups(gx, gy, 1);
@@ -3434,7 +3583,8 @@ impl Renderer {
                             if compute {
                                 let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
                                 let (gx, gy) = if k == 0 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
-                                let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("backdrop blur"), timestamp_writes: None });
+                                let mut blur_pass =
+                                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("backdrop blur"), timestamp_writes: None });
                                 blur_pass.set_pipeline(&self.blur_compute);
                                 blur_pass.set_bind_group(0, blur_bind, &[]);
                                 blur_pass.dispatch_workgroups(gx, gy, 1);
@@ -3488,7 +3638,7 @@ impl Renderer {
                     Cmd::Shapes { first, count } => {
                         if !bound_shapes {
                             pass.set_pipeline(&self.pipeline);
-                            pass.set_bind_group(0, &self.bind_globals, &[]);
+                            pass.set_bind_group(0, &bind_globals, &[]);
                             pass.set_bind_group(1, bind, &[]);
                             bound_shapes = true;
                             // A pipeline switch drops the other side's state: the next mesh draw
@@ -3499,12 +3649,12 @@ impl Renderer {
                     }
                     Cmd::Glass(_) => {}
                     Cmd::Mesh { first, count } => {
-                        let (Some((vb, _)), Some((ib, _))) = (self.mesh_verts.as_ref(), self.mesh_indices.as_ref()) else {
+                        let (Some(vb), Some(ib)) = (mesh_verts.as_ref(), mesh_indices.as_ref()) else {
                             continue;
                         };
                         if !bound_mesh {
                             pass.set_pipeline(&self.mesh_pipeline);
-                            pass.set_bind_group(0, &self.bind_globals, &[]);
+                            pass.set_bind_group(0, &bind_globals, &[]);
                             pass.set_bind_group(1, mesh_paint_bind, &[]);
                             pass.set_vertex_buffer(0, vb.slice(..));
                             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -3525,22 +3675,17 @@ impl Renderer {
                                 continue;
                             };
                             pass.set_pipeline(&self.inner_pipeline);
-                            pass.set_bind_group(0, &self.bind_globals, &[]);
+                            pass.set_bind_group(0, &bind_globals, &[]);
                             pass.set_bind_group(1, inner_bind, &[]);
                         } else {
                             pass.set_pipeline(&self.shadow_pipeline);
-                            pass.set_bind_group(0, &self.bind_globals, &[]);
+                            pass.set_bind_group(0, &bind_globals, &[]);
                             pass.set_bind_group(1, &res.draw_bind, &[]);
                         }
-                        // The target is `ceil(bounds / scale)` texels, so what it covers once
-                        // upsampled is `target * scale` device pixels — not `bounds`, which can be
-                        // up to a pixel wider or narrower. Using `bounds` here shifted the whole
-                        // shadow by that fraction every time the zoom crossed a texel boundary.
-                        let vw = (plan.target[0] as f32 * plan.scale).max(1.0);
-                        let vh = (plan.target[1] as f32 * plan.scale).max(1.0);
-                        pass.set_viewport(plan.bounds[0], plan.bounds[1], vw, vh, 0.0, 1.0);
+                        // The target is `ceil(bounds / scale)` texels and the tint carries where it
+                        // lands, so the quad is drawn over the whole frame and the shader maps its
+                        // own pixels — a viewport at a negative origin is not portable.
                         pass.draw(0..3, 0..1);
-                        pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
                         bound_shapes = false;
                         bound_mesh = false;
                     }
@@ -3640,7 +3785,7 @@ impl Renderer {
                                 continue;
                             };
                             pass.set_pipeline(&self.composite_pipeline);
-                            pass.set_bind_group(0, &self.bind_globals, &[]);
+                            pass.set_bind_group(0, &bind_globals, &[]);
                             pass.set_bind_group(1, bind, &[]);
                             pass.draw(0..6, 0..1);
                         }
@@ -3652,7 +3797,7 @@ impl Renderer {
                             continue;
                         };
                         pass.set_pipeline(&self.mask_pipeline);
-                        pass.set_bind_group(0, &self.bind_globals, &[]);
+                        pass.set_bind_group(0, &bind_globals, &[]);
                         pass.set_bind_group(1, &res.bind, &[]);
                         pass.draw(0..3, 0..1);
                         bound_shapes = false;
@@ -3664,40 +3809,65 @@ impl Renderer {
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &target.resolve, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             wgpu::TexelCopyBufferInfo {
-                buffer: &target.readback,
+                buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         profile.mark("encode");
-        self.queue.submit(Some(encoder.finish()));
+        profile.report();
+        frames.push(Frame { encoder, readback, width: w, height: h, padded });
+        Ok(())
+    }
+
+    /// The batch's one submit, then one poll and one row-by-row copy per frame back into tight RGBA8.
+    fn submit_frames(&mut self, frames: Vec<Frame>, scope: wgpu::ErrorScopeGuard) -> Result<Vec<Vec<u8>>, RenderError> {
+        let mut commands = Vec::with_capacity(frames.len());
+        let mut tails = Vec::with_capacity(frames.len());
+        for Frame { encoder, readback, width, height, padded } in frames {
+            commands.push(encoder.finish());
+            tails.push((readback, width, height, padded));
+        }
+        let mut profile = Profile::new();
+        self.queue.submit(commands);
         profile.mark("submit");
 
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(RenderError::Device(format!("the GPU rejected the frame: {error}")));
         }
 
-        let slice = target.readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
+        // Start every map before waiting: one fence covers the whole batch.
+        let mut channels = Vec::with_capacity(tails.len());
+        for (readback, ..) in &tails {
+            let (tx, rx) = std::sync::mpsc::channel();
+            readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            channels.push(rx);
+        }
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         profile.mark("readback");
-        let mapped = rx.recv().ok().and_then(Result::ok);
-        if mapped.is_none() {
-            return Err(RenderError::Device("the frame could not be read back".into()));
+
+        let mut out = Vec::with_capacity(tails.len());
+        for ((readback, w, h, padded), rx) in tails.into_iter().zip(channels) {
+            let mapped = rx.recv().ok().and_then(Result::ok);
+            if mapped.is_none() {
+                return Err(RenderError::Device("the frame could not be read back".into()));
+            }
+            let slice = readback.slice(..);
+            let Ok(view) = slice.get_mapped_range() else {
+                return Err(RenderError::Device("the read-back buffer could not be mapped".into()));
+            };
+            let unpadded = w * 4;
+            let mut pixels = Vec::with_capacity((unpadded * h) as usize);
+            for row in 0..h {
+                let start = (row * padded) as usize;
+                pixels.extend_from_slice(&view[start..start + unpadded as usize]);
+            }
+            drop(view);
+            readback.unmap();
+            out.push(pixels);
         }
-        let Ok(view) = slice.get_mapped_range() else {
-            return Err(RenderError::Device("the read-back buffer could not be mapped".into()));
-        };
-        let mut out = Vec::with_capacity((unpadded * h) as usize);
-        for row in 0..h {
-            let start = (row * padded) as usize;
-            out.extend_from_slice(&view[start..start + unpadded as usize]);
-        }
-        drop(view);
-        target.readback.unmap();
         profile.mark("copy");
         profile.report();
         Ok(out)

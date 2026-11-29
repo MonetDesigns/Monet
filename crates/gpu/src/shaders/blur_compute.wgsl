@@ -86,16 +86,29 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wid: v
   }
   workgroupBarrier();
 
-  // Two inclusive scans in place (Hillis-Steele). Every round reads `scan[k - offset]` while
-  // another thread may be writing it, so each round is fenced on both sides.
+  // Two inclusive scans in place (Hillis-Steele). A round has to read the *previous* round's
+  // values: one thread's write to `scan[k]` is another thread's read of `scan[k - offset]` in the
+  // same round, so fusing the two makes the result depend on how the workgroup was scheduled and
+  // the same frame blurs differently run to run. Each thread stages its four values in registers,
+  // the barrier closes the read phase, and only then does anything get written.
+  var staged: array<vec4<u32>, 4>;
   for (var round = 0; round < 2; round = round + 1) {
     var offset: u32 = 1u;
     loop {
       if (offset >= MAX_SCAN) { break; }
+      for (var i = 0u; i < 4u; i = i + 1u) {
+        let k = tid + i * SEGMENT;
+        var next = vec4<u32>(0u, 0u, 0u, 0u);
+        if (k < MAX_SCAN && k >= offset) {
+          next = scan[k] + scan[k - offset];
+        }
+        staged[i] = next;
+      }
       workgroupBarrier();
-      for (var k = tid; k < MAX_SCAN; k = k + 256u) {
-        if (k >= offset) {
-          scan[k] = scan[k] + scan[k - offset];
+      for (var i = 0u; i < 4u; i = i + 1u) {
+        let k = tid + i * SEGMENT;
+        if (k < MAX_SCAN && k >= offset) {
+          scan[k] = staged[i];
         }
       }
       workgroupBarrier();

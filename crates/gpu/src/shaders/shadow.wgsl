@@ -20,6 +20,9 @@ struct Tint {
   // [center_x, center_y, radius, enabled] in device pixels.
   color2: vec4<f32>,
   grad: vec4<f32>,
+  // Where this target lands in the frame: [x, y, width, height] in device pixels. A tile's support
+  // can start left of or above the frame, so the quad is placed by sampling, not by a viewport.
+  dest: vec4<f32>,
 };
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -42,13 +45,17 @@ fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  let uv = (in.pos.xy - tint.dest.xy) / max(tint.dest.zw, vec2<f32>(1.0, 1.0));
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+    discard;
+  }
   let c = tint.clip;
   if (c.z >= 0.0) {
     if (in.pos.x < c.x || in.pos.y < c.y || in.pos.x >= c.x + c.z || in.pos.y >= c.y + c.w) {
       discard;
     }
   }
-  let s = textureSample(tex, samp, in.uv);
+  let s = textureSample(tex, samp, uv);
   // A gradient layer blur was rendered with its own paint, then blurred: the texture already holds
   // the premultiplied result, so return it instead of tinting a white mask.
   if (tint.grad.w > 1.5) {
