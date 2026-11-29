@@ -325,6 +325,15 @@ pub struct ShadowNode {
     pub cover: bool,
 }
 
+/// A two-stop radial gradient carried by a layer blur: the first colour is the inner stop, the
+/// second is the outer stop. Centre and radius are device pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlurGradient {
+    pub outer: Rgba,
+    pub center: [f32; 2],
+    pub radius: f32,
+}
+
 /// A layer blur of an SDF box: the box's coverage blurred by the CPU's box approximation and repainted
 /// with the box's own fill. Painted in the box's place (the fill is not drawn sharp), before the node's
 /// children and stroke, which a blurred layer would have included (this build only takes boxes whose
@@ -337,8 +346,16 @@ pub struct LayerBlurNode {
     pub shape: ShapeKind,
     /// Gaussian-equivalent blur radius in device pixels (the CPU's `radius / 2 * scale`).
     pub sigma: f32,
-    /// The fill, straight sRGB, its alpha already folded with the node's opacity.
+    /// The fill's inner colour (or its only colour), straight sRGB, its alpha already folded with the
+    /// node's opacity.
     pub color: Rgba,
+    /// The fill as the shape shader can paint it, used to blur a gradient's own colours rather than
+    /// tinting a white silhouette with a per-pixel approximation.
+    pub paint: Paint,
+    /// The node's opacity, folded into the silhouette when [`Self::gradient`] is set.
+    pub opacity: f32,
+    /// A radial gradient's outer stop and device-space centre/radius. `None` means a solid tint.
+    pub gradient: Option<BlurGradient>,
     pub clip: Clip,
 }
 

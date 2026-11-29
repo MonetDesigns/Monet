@@ -39,6 +39,6 @@ pub mod render;
 pub use backend::{Capability, DeviceClass};
 pub use prefs::{Effective, RenderBackend};
 pub use scene::{
-    BackdropNode, GrainMode, Item, LayerBlurNode, MeshNode, NoiseNode, Paint, ProgressiveBlurNode, Scene, ShadowNode, ShapeKind, ShapeNode,
-    TextureNode, Viewport,
+    BackdropNode, BlurGradient, GrainMode, Item, LayerBlurNode, MeshNode, NoiseNode, Paint, ProgressiveBlurNode, Scene, ShadowNode, ShapeKind,
+    ShapeNode, TextureNode, Viewport,
 };

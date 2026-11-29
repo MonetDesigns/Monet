@@ -665,6 +665,42 @@ fn two_drop_shadows_on_a_rotated_card_match_the_cpu() {
 }
 
 #[test]
+fn a_radial_gradient_layer_blur_matches_the_cpu() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let field = doc
+        .create(page, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Field", 40.0, 40.0, 120.0, 120.0)
+        .expect("ellipse");
+    if let Ok(n) = doc.get_mut(field) {
+        n.fills = vec![Paint::gradient(Gradient {
+            kind: GradientKind::Radial,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::new(0.1, 0.7, 0.5, 1.0) },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(0.1, 0.7, 0.5, 0.0) },
+            ],
+            from: (0.5, 0.5),
+            to: (0.5, 1.0),
+            width: (1.0, 0.5),
+        })];
+        n.effects = vec![figcraft_doc::Effect { kind: figcraft_doc::EffectKind::LayerBlur(figcraft_doc::Blur::uniform(20.0)), visible: true }];
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "a radial gradient layer blur must stay on the GPU path: {:?}", scene.unsupported_features());
+    assert_eq!(scene.items.iter().filter(|item| matches!(item, figcraft_gpu::scene::Item::Blur(_))).count(), 1);
+
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tol = Tolerance { per_channel: 3, max_bad_ratio: 0.04 };
+    let report = compare(&cpu, &gpu, tol).expect("comparable");
+    assert!(report.passes(tol), "{}", report.summary());
+}
+
+#[test]
 fn a_single_child_group_opacity_matches_the_cpu() {
     let mut doc = Document::default();
     let page = doc.pages[0];

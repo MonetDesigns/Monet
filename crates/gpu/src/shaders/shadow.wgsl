@@ -16,6 +16,10 @@ struct Tint {
   clip: vec4<f32>,
   // Unused here (the cover variant uses the inner shader); kept so the two tint buffers agree.
   mode: vec4<f32>,
+  // A layer blur may repaint a two-stop radial gradient: outer colour, then
+  // [center_x, center_y, radius, enabled] in device pixels.
+  color2: vec4<f32>,
+  grad: vec4<f32>,
 };
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -45,9 +49,20 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
   }
   let s = textureSample(tex, samp, in.uv);
-  let a = s.a * tint.color.a;
+  // A gradient layer blur was rendered with its own paint, then blurred: the texture already holds
+  // the premultiplied result, so return it instead of tinting a white mask.
+  if (tint.grad.w > 1.5) {
+    return s;
+  }
+  var tint_color = tint.color;
+  if (tint.grad.w > 0.5) {
+    let p = in.pos.xy;
+    let t = clamp(length(p - tint.grad.xy) / max(tint.grad.z, 1e-6), 0.0, 1.0);
+    tint_color = mix(tint.color, tint.color2, t);
+  }
+  let a = s.a * tint_color.a;
   if (a <= 0.0) {
     discard;
   }
-  return vec4<f32>(tint.color.r * a, tint.color.g * a, tint.color.b * a, a);
+  return vec4<f32>(tint_color.r * a, tint_color.g * a, tint_color.b * a, a);
 }

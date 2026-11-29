@@ -28,8 +28,8 @@ use figcraft_geom::{Affine, BezPath, Point};
 
 use crate::geometry;
 use crate::scene::{
-    BackdropNode, Clip, GradientKind, GrainMode, GroupNode, LayerBlurNode, MAX_STOPS, MeshNode, NoiseNode, Paint, ProgressiveBlurNode, Rgba, Scene,
-    ShadowNode, ShapeKind, ShapeNode, Stop, TextureNode, Viewport, is_similarity,
+    BackdropNode, BlurGradient, Clip, GradientKind, GrainMode, GroupNode, LayerBlurNode, MAX_STOPS, MeshNode, NoiseNode, Paint, ProgressiveBlurNode,
+    Rgba, Scene, ShadowNode, ShapeKind, ShapeNode, Stop, TextureNode, Viewport, is_similarity,
 };
 
 /// The deepest subtree walked; a document that nests deeper is a broken file and a fallback.
@@ -724,26 +724,60 @@ fn layer_blur(
     true
 }
 
-/// Whether this node's layer is exactly one opaque SDF box fill, so blurring the box's coverage and
-/// repainting it is what the CPU's layer blur does. Children, strokes, its own or an ancestor's clip,
-/// other effects and boxes close enough to the frame edge that the blur would read past it are all
-/// declined (the CPU's layer can carry content outside the frame; this build cannot).
+/// A layer blur can repaint a solid or a two-stop radial gradient. Other paints need the CPU's
+/// full layer readback, not a tint of the blurred silhouette.
+fn layer_blur_fill_supported(fill: &DocPaint) -> bool {
+    if fill.solid_color().is_some() {
+        return true;
+    }
+    matches!(&fill.kind, PaintKind::Gradient(g) if g.kind == DocGradientKind::Radial && g.stops.len() == 2)
+}
+
+/// The inner/outer colours and optional device-space radial gradient for a layer-blur fill.
+fn layer_blur_colors(fill: &DocPaint, m: Affine, w: f64, h: f64, opacity: f32) -> Option<(Rgba, Option<BlurGradient>)> {
+    if let Some(color) = fill.solid_color() {
+        let mut c = Rgba::from_color(color);
+        c.a *= opacity.clamp(0.0, 1.0);
+        return Some((c, None));
+    }
+    let PaintKind::Gradient(g) = &fill.kind else { return None };
+    if g.kind != DocGradientKind::Radial || g.stops.len() != 2 {
+        return None;
+    }
+    let center = map_point(m, g.from.0 * w, g.from.1 * h);
+    let end = map_point(m, g.to.0 * w, g.to.1 * h);
+    let radius = (end.0 - center.0).hypot(end.1 - center.1);
+    if !radius.is_finite() || radius <= 1e-6 {
+        return None;
+    }
+    let mut inner = Rgba::from_color(g.stops[0].color);
+    let mut outer = Rgba::from_color(g.stops[1].color);
+    let alpha = opacity.clamp(0.0, 1.0);
+    inner.a *= alpha;
+    outer.a *= alpha;
+    Some((inner, Some(BlurGradient { outer, center: [center.0 as f32, center.1 as f32], radius: radius as f32 })))
+}
+
+/// Whether this node's layer is exactly one SDF box fill, so blurring the box's coverage and
+/// repainting it is what the CPU's layer blur does. Children, strokes, its own or an ancestor's clip
+/// and other effects are declined. A box may bleed past the frame: the blur target is frame-sized,
+/// which clips the silhouette where the CPU's frame-sized output clips it.
 #[allow(clippy::too_many_arguments)]
 fn can_blur_layer(
     n: &Node,
     blurs: &[&figcraft_doc::Blur],
-    clip: Clip,
-    m: Affine,
-    w: f64,
-    h: f64,
+    _clip: Clip,
+    _m: Affine,
+    _w: f64,
+    _h: f64,
     scale: f64,
-    frame_width: u32,
-    frame_height: u32,
+    _frame_width: u32,
+    _frame_height: u32,
 ) -> bool {
     let [_blur] = blurs else {
         return false;
     };
-    if !n.children.is_empty() || n.has_visible_stroke() || n.clip || !clip.is_none() {
+    if !n.children.is_empty() || n.has_visible_stroke() || n.clip {
         return false;
     }
     if n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
@@ -752,45 +786,40 @@ fn can_blur_layer(
     let mut fills = 0;
     for fill in n.fills.iter().filter(|f| f.visible) {
         fills += 1;
-        if !matches!(fill.blend, BlendMode::Normal) || fill.solid_color().is_none() {
+        if !matches!(fill.blend, BlendMode::Normal) || !layer_blur_fill_supported(fill) {
             return false;
         }
     }
     if fills != 1 {
         return false;
     }
-    // The CPU blurs a layer that may extend past the frame; this pipeline only has the frame, so a
-    // box whose blur reaches outside it would read different pixels at the border. All four
-    // transformed corners matter: a rotated box can cross the edge with only its unseen corner.
-    let reach = blurs[0].max_radius() * 1.5 * scale;
-    if !reach.is_finite() || blurs[0].max_radius() / 2.0 * scale > MAX_BLUR_SIGMA {
+    // The frame-sized target clips a bleeding silhouette the same way the CPU's frame-sized
+    // output clips it; only the shader's work limit remains.
+    if !blurs[0].max_radius().is_finite() || blurs[0].max_radius() / 2.0 * scale > MAX_BLUR_SIGMA {
         return false;
     }
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for (x, y) in corners {
-        let (px, py) = map_point(m, x, y);
-        min_x = min_x.min(px);
-        max_x = max_x.max(px);
-        min_y = min_y.min(py);
-        max_y = max_y.max(py);
-    }
-    min_x - reach >= 0.0 && min_y - reach >= 0.0 && max_x + reach <= f64::from(frame_width) && max_y + reach <= f64::from(frame_height)
+    true
 }
 
 /// A layer blur: the box's coverage blurred by the same chain and repainted with its single fill.
 #[allow(clippy::too_many_arguments)]
 fn emit_layer_blur(shape: ShapeKind, m: Affine, w: f64, h: f64, scale: f64, blur: &figcraft_doc::Blur, n: &Node, clip: Clip, scene: &mut Scene) {
-    let Some(fill) = n.fills.iter().filter(|f| f.visible).find_map(|f| f.solid_color()) else {
+    let Some(fill) = n.fills.iter().find(|f| f.visible) else {
         return;
     };
-    let mut color = Rgba::from_color(fill);
-    color.a *= n.opacity.clamp(0.0, 1.0);
+    let Some((color, gradient)) = layer_blur_colors(fill, m, w, h, n.opacity) else {
+        scene.unsupported("effect", format!("`{}` carries a layer-blur paint this build cannot draw", n.name));
+        return;
+    };
+    let Some(paint) = paint_of(fill, scene, &n.name, 0) else {
+        return;
+    };
     let b = blur.sanitized();
     if b.is_progressive() {
+        if gradient.is_some() {
+            scene.unsupported("effect", format!("`{}` has a progressive gradient layer blur", n.name));
+            return;
+        }
         let (s0, s1) = (b.start_radius / 2.0 * scale, b.radius / 2.0 * scale);
         let start = map_point(m, b.start.0 * w, b.start.1 * h);
         let end = map_point(m, b.end.0 * w, b.end.1 * h);
@@ -813,6 +842,9 @@ fn emit_layer_blur(shape: ShapeKind, m: Affine, w: f64, h: f64, scale: f64, blur
             shape,
             sigma: (b.radius / 2.0 * scale) as f32,
             color,
+            paint,
+            opacity: n.opacity.clamp(0.0, 1.0) as f32,
+            gradient,
             clip,
         });
     }

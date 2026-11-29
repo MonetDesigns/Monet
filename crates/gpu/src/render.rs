@@ -23,7 +23,7 @@ use figcraft_doc::{Document, NodeId};
 use figcraft_geom::Affine;
 
 use crate::doc_scene;
-use crate::scene::{Clip, Item, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
+use crate::scene::{BlurGradient, Clip, Item, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
 
 /// Samples per pixel the target uses. Tessellated geometry gets its coverage from these.
 const SAMPLES: u32 = 4;
@@ -257,6 +257,11 @@ struct ShadowPlan {
     cover_count: u32,
     sigma: f32,
     color: Rgba,
+    /// Layer blurs may repaint a two-stop radial gradient; shadows are a flat tint.
+    gradient: Option<BlurGradient>,
+    /// The silhouette already carries the layer's own gradient colours (a blurred gradient), so the
+    /// fragment returns the sampled premultiplied colour instead of tinting a white mask.
+    caster_color: bool,
     clip: Clip,
     inner: bool,
     /// The cover texture masks the tint: keep it (inner) or subtract it (drop, `show_behind` false).
@@ -521,6 +526,8 @@ impl CommandList {
                         cover_count,
                         sigma: shadow.sigma,
                         color: shadow.color,
+                        gradient: None,
+                        caster_color: false,
                         clip: shadow.clip,
                         inner: shadow.inner,
                         cover: shadow.cover,
@@ -535,9 +542,9 @@ impl CommandList {
                         mat: blur.mat,
                         size: blur.size,
                         shape: blur.shape,
-                        paint: Paint::Solid(Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                        paint: if blur.gradient.is_some() { blur.paint.clone() } else { Paint::Solid(Rgba::new(1.0, 1.0, 1.0, 1.0)) },
                         clip: blur.clip,
-                        opacity: 1.0,
+                        opacity: if blur.gradient.is_some() { blur.opacity } else { 1.0 },
                     };
                     let first = self.shadow_instances.len() as u32;
                     self.shadow_instances.push(GpuInstance::of(&caster));
@@ -549,6 +556,8 @@ impl CommandList {
                         cover_count: 0,
                         sigma: blur.sigma,
                         color: blur.color,
+                        gradient: blur.gradient,
+                        caster_color: blur.gradient.is_some(),
                         clip: blur.clip,
                         inner: false,
                         cover: false,
@@ -1671,12 +1680,18 @@ impl Renderer {
 
         let tint = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow tint"),
-            size: 48,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         // mode: 0 = multiply by cover (inner), 1 = multiply by 1 - cover (drop behind the caster).
         let mode = if plan.inner { 0.0f32 } else { 1.0 };
+        let outer = plan.gradient.map_or(plan.color, |g| g.outer);
+        let grad = if plan.caster_color {
+            [0.0, 0.0, 1.0, 2.0]
+        } else {
+            plan.gradient.map_or([0.0; 4], |g| [g.center[0], g.center[1], g.radius.max(1e-6), 1.0])
+        };
         let tint_values = [
             plan.color.r,
             plan.color.g,
@@ -1690,6 +1705,14 @@ impl Renderer {
             0.0,
             0.0,
             0.0,
+            outer.r,
+            outer.g,
+            outer.b,
+            outer.a,
+            grad[0],
+            grad[1],
+            grad[2],
+            grad[3],
         ];
         self.queue.write_buffer(&tint, 0, bytemuck::cast_slice(&tint_values));
         let draw_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
