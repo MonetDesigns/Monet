@@ -255,7 +255,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     sd = sd_regular(sp / hn, 1.0, inst.params.x, inst.params.y, kind == 3);
   }
   let sw = max(aa_local, 1e-5);
-  let scov = clamp(0.5 - sd / sw, 0.0, 1.0);
+  let scov = 1.0 - smoothstep(-0.5, 0.5, sd / sw);
   var src = vec4<f32>(params.color.rgb * (params.color.a * scov), params.color.a * scov);
 
   // `clip_to_shape` multiplies the copied pixel by the layer alpha at the destination, exactly
@@ -272,7 +272,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
       dd = sd_regular(p / hn, 1.0, inst.params.x, inst.params.y, kind == 3);
     }
     let dw = max(aa_local, 1e-5);
-    let dcov = clamp(0.5 - dd / dw, 0.0, 1.0);
+    let dcov = 1.0 - smoothstep(-0.5, 0.5, dd / dw);
     let keep = params.color.a * dcov;
     src = src * keep;
   }

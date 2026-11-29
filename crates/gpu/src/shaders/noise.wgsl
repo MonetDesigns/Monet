@@ -228,7 +228,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   let w = max(fwidth(d), 1e-5);
-  let coverage = clamp(0.5 - d / w, 0.0, 1.0);
+  let coverage = 1.0 - smoothstep(-0.5, 0.5, d / w);
   if (coverage <= 0.0) {
     discard;
   }

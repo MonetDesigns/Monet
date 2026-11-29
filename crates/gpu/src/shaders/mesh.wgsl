@@ -62,7 +62,7 @@ fn clip_mask(pos: vec2<f32>, clip: vec4<f32>, radii: vec4<f32>) -> f32 {
   let q = abs(p) - half + vec2<f32>(r);
   let sd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
   let w = max(fwidth(sd), 1e-5);
-  return clamp(0.5 - sd / w, 0.0, 1.0);
+  return 1.0 - smoothstep(-0.5, 0.5, sd / w);
 }
 
 @fragment

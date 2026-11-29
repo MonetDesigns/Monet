@@ -242,7 +242,10 @@ fn clip_mask(pos: vec2<f32>, clip: vec4<f32>, radii: vec4<f32>) -> f32 {
   let q = abs(p) - half + vec2<f32>(r);
   let sd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
   let w = max(fwidth(sd), 1e-5);
-  return clamp(0.5 - sd / w, 0.0, 1.0);
+  // Figma's SDF coverage: normalize by the screen-space derivative, then a
+  // cubic smoothstep across one device pixel. The support is the same as the
+  // old linear ramp, but the profile is smoother on diagonal edges.
+  return 1.0 - smoothstep(-0.5, 0.5, sd / w);
 }
 
 @fragment
@@ -271,7 +274,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
   // conditional discard: a fragment-position-dependent discard would make Naga reject `fwidth`
   // (it is not uniform control flow) at pipeline creation.
   let w = max(fwidth(d), 1e-5);
-  let coverage = clamp(0.5 - d / w, 0.0, 1.0);
+  let coverage = 1.0 - smoothstep(-0.5, 0.5, d / w);
   if (clip_a <= 0.0 || coverage <= 0.0) {
     discard;
   }
