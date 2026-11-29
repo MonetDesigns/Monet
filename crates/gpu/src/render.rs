@@ -37,6 +37,13 @@ const MAX_OFFSCREEN_BYTES: u64 = 512 * 1024 * 1024;
 /// from turning into tens of billions of texture reads. Larger blurs stay on the CPU.
 const MAX_BLUR_SIGMA: f32 = 128.0;
 
+/// How many of a shadow's six box passes to record. A diagnostic only: `MONET_SHADOW_BLUR_PASSES=0`
+/// renders the unblurred silhouette, which is wrong to look at but isolates the blur's GPU time from
+/// the silhouette and composite passes around it.
+fn shadow_blur_passes() -> usize {
+    std::env::var("MONET_SHADOW_BLUR_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(6).min(6)
+}
+
 /// Why a frame did not render on the GPU.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderError {
@@ -3012,8 +3019,9 @@ impl Renderer {
                     pass.draw(0..6, plan.cover_first..plan.cover_first + plan.cover_count);
                 }
             }
+            let blur_passes = shadow_blur_passes();
             for res in &shadow_resources {
-                for (k, blur_bind) in res.blur_binds.iter().enumerate() {
+                for (k, blur_bind) in res.blur_binds.iter().take(blur_passes).enumerate() {
                     // Even passes write the ping-pong texture, odd ones the other; the last is `pong`.
                     let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
