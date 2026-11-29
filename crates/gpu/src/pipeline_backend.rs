@@ -93,8 +93,12 @@ impl RenderBackend for GpuBackend {
 
 #[cfg(feature = "wgpu")]
 impl GpuBackend {
-    /// R3.1/R3.2's first executor: the plan decides the grid; each tile is built at its own
-    /// viewport (expanded by the bleed) and cropped back before it is copied into the full image.
+    /// R3.1/R3.2's first executor: the plan decides the grid, the document is built **once** for the
+    /// frame, and each tile crops that scene (shifted so its top-left is the origin) before it is
+    /// rendered and cropped back into the full image. Building per tile multiplied the document walk,
+    /// the node identities and the scene's unsupported list by the tile count; cropping keeps one
+    /// build per request, which is the architecture's rule.
+    ///
     /// The tiles are correct at canvas quality; exact effects whose reach exceeds the configured
     /// bleed still need R3's tile-local target stack.
     fn render_tiles(&mut self, request: &RenderRequest, plan: TilePlan) -> Result<RenderOutput, PipelineError> {
@@ -122,18 +126,7 @@ impl GpuBackend {
             let ex1 = (rect.x + rect.width + bleed).min(plan.width);
             let ey1 = (rect.y + rect.height + bleed).min(plan.height);
             let (ew, eh) = (ex1 - ex0, ey1 - ey0);
-            let view = Viewport {
-                origin: (
-                    request.view.origin.0 + f64::from(ex0) / request.view.scale,
-                    request.view.origin.1 + f64::from(ey0) / request.view.scale,
-                ),
-                scale: request.view.scale,
-                width: ew,
-                height: eh,
-            };
-            let build_started = Instant::now();
-            let scene = Self::scene_at(request, view)?;
-            stats.build += build_started.elapsed();
+            let scene = full.cropped(ex0, ey0, ew, eh);
             if !scene.is_supported() {
                 let features: Vec<String> = scene.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
                 return Err(PipelineError::Unsupported(features.join(", ")));

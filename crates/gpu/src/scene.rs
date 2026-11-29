@@ -534,6 +534,100 @@ pub fn items_bounds(items: &[Item]) -> Option<[f32; 4]> {
     items.iter().filter_map(Item::bounds).reduce(union)
 }
 
+/// One item moved by `(-dx, -dy)` in device space, for [`Scene::cropped`]. Document-space fields
+/// (box sizes, gradient handles, `local_verts`) are untouched; only things already in device pixels
+/// move.
+fn shifted(item: &Item, dx: f32, dy: f32) -> Item {
+    let clip = |c: Clip| shifted_clip(c, dx, dy);
+    match item {
+        Item::Shape(s) => {
+            let mut s = s.clone();
+            s.mat[4] -= dx;
+            s.mat[5] -= dy;
+            s.clip = clip(s.clip);
+            Item::Shape(s)
+        }
+        Item::Mesh(m) => {
+            let mut m = m.clone();
+            m.verts = m.verts.iter().map(|[x, y]| [x - dx, y - dy]).collect::<Vec<_>>().into();
+            m.clip = clip(m.clip);
+            Item::Mesh(m)
+        }
+        Item::Glass(g) => {
+            let mut g = g.clone();
+            g.mat[4] -= dx;
+            g.mat[5] -= dy;
+            g.clip = clip(g.clip);
+            Item::Glass(g)
+        }
+        Item::Shadow(s) => {
+            let mut s = s.clone();
+            s.mat[4] -= dx;
+            s.mat[5] -= dy;
+            s.clip = clip(s.clip);
+            Item::Shadow(s)
+        }
+        Item::Blur(b) => {
+            let mut b = b.clone();
+            b.mat[4] -= dx;
+            b.mat[5] -= dy;
+            b.clip = clip(b.clip);
+            Item::Blur(b)
+        }
+        Item::ProgressiveBlur(b) => {
+            let mut b = b.clone();
+            b.mat[4] -= dx;
+            b.mat[5] -= dy;
+            b.start = [b.start[0] - dx, b.start[1] - dy];
+            b.end = [b.end[0] - dx, b.end[1] - dy];
+            b.clip = clip(b.clip);
+            Item::ProgressiveBlur(b)
+        }
+        Item::Backdrop(b) => {
+            let mut b = b.clone();
+            b.mat[4] -= dx;
+            b.mat[5] -= dy;
+            b.clip = clip(b.clip);
+            Item::Backdrop(b)
+        }
+        Item::Noise(n) => {
+            let mut n = n.clone();
+            n.mat[4] -= dx;
+            n.mat[5] -= dy;
+            n.clip = clip(n.clip);
+            Item::Noise(n)
+        }
+        Item::Texture(t) => {
+            let mut t = t.clone();
+            t.mat[4] -= dx;
+            t.mat[5] -= dy;
+            t.clip = clip(t.clip);
+            Item::Texture(t)
+        }
+        Item::Group(g) => {
+            let mut g = g.clone();
+            g.bounds = [g.bounds[0] - dx, g.bounds[1] - dy, g.bounds[2], g.bounds[3]];
+            g.items = g.items.iter().map(|i| shifted(i, dx, dy)).collect();
+            Item::Group(g)
+        }
+        Item::Mask(m) => {
+            let mut m = m.clone();
+            m.content = m.content.iter().map(|i| shifted(i, dx, dy)).collect();
+            m.mask = m.mask.iter().map(|i| shifted(i, dx, dy)).collect();
+            Item::Mask(m)
+        }
+    }
+}
+
+/// `Clip::NONE` is the sentinel `[-1, -1, -1, -1]`; subtracting from it would turn "no clip" into a
+/// real rectangle far off screen.
+fn shifted_clip(clip: Clip, dx: f32, dy: f32) -> Clip {
+    if clip.is_none() {
+        return clip;
+    }
+    Clip([clip.0[0] - dx, clip.0[1] - dy, clip.0[2], clip.0[3]], clip.1)
+}
+
 fn mapped_box(mat: [f32; 6], size: [f32; 2]) -> [f32; 4] {
     let corners = [[0.0, 0.0], [size[0], 0.0], [size[0], size[1],], [0.0, size[1]]];
     let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -812,6 +906,42 @@ impl Scene {
     pub fn rebuild_paint_tree(&mut self) {
         let mut builder = PaintTreeBuilder::default();
         self.root = builder.build(&self.items, &self.item_nodes, 0);
+    }
+
+    /// A view of this scene cropped to `width` × `height` at `(x, y)` in device pixels, with that
+    /// corner moved to `(0, 0)`.
+    ///
+    /// The architecture builds a scene **once** per frame and lets tiles crop it; rebuilding the
+    /// document per tile multiplied the build cost by the tile count and gave every tile its own
+    /// node identities. Only device-space coordinates move: local boxes, gradient handles and mesh
+    /// `local_verts` stay in document units and are not touched. Items whose bounds miss the crop
+    /// entirely are dropped, because the target could not show them anyway.
+    pub fn cropped(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        let dx = x as f32;
+        let dy = y as f32;
+        let (w, h) = (width as f32, height as f32);
+        let mut out = Self {
+            width,
+            height,
+            clear: self.clear,
+            items: Vec::with_capacity(self.items.len()),
+            item_nodes: Vec::with_capacity(self.item_nodes.len()),
+            current_node: self.current_node,
+            root: Vec::new(),
+            unsupported: self.unsupported.clone(),
+        };
+        for (item, node) in self.items.iter().zip(&self.item_nodes) {
+            let item = shifted(item, dx, dy);
+            let Some(bounds) = item.bounds() else { continue };
+            let visible = bounds[0] < w && bounds[1] < h && bounds[0] + bounds[2] > 0.0 && bounds[1] + bounds[3] > 0.0;
+            if !visible {
+                continue;
+            }
+            out.items.push(item);
+            out.item_nodes.push(*node);
+        }
+        out.rebuild_paint_tree();
+        out
     }
 
     /// The old `items` view, reconstructed from the Z tree. Z0 uses this to prove the adapter is a
@@ -1321,6 +1451,72 @@ mod tests {
             clip: Clip::NONE,
             opacity: 1.0,
         }
+    }
+
+    /// A tile is a crop of one built scene: device-space numbers move by the crop's corner, document
+    /// space numbers do not, and the no-clip sentinel survives.
+    #[test]
+    fn a_cropped_scene_moves_device_coordinates_only() {
+        let mut scene = Scene::with_clear(200, 160, Rgba::new(1.0, 1.0, 1.0, 1.0));
+        let mut shape = plain(100.0, 50.0, 20.0, 10.0, Paint::Solid(Rgba::new(0.0, 0.0, 0.0, 1.0)));
+        shape.clip = Clip([90.0, 40.0, 40.0, 30.0], [3.0, 4.0, 5.0, 6.0]);
+        scene.push(shape);
+        let mut plain_shape = plain(120.0, 60.0, 8.0, 8.0, Paint::Solid(Rgba::new(0.0, 1.0, 0.0, 1.0)));
+        plain_shape.clip = Clip::NONE;
+        scene.push(plain_shape);
+
+        let tile = scene.cropped(96, 48, 64, 64);
+        assert_eq!((tile.width, tile.height), (64, 64));
+        assert_eq!(tile.clear, scene.clear);
+        assert_eq!(tile.items.len(), 2);
+        let Item::Shape(first) = &tile.items[0] else { panic!("shape") };
+        assert_eq!([first.mat[4], first.mat[5]], [4.0, 2.0], "device coords move by the crop corner");
+        assert_eq!(first.size, [20.0, 10.0], "the box is in document units and stays");
+        // A real clip moves with the geometry; its extents and radii do not change.
+        assert_eq!(first.clip.0, [-6.0, -8.0, 40.0, 30.0]);
+        assert_eq!(first.clip.1, [3.0, 4.0, 5.0, 6.0]);
+        let Item::Shape(second) = &tile.items[1] else { panic!("shape") };
+        assert!(second.clip.is_none(), "the sentinel must not become an off-screen rectangle");
+        assert_eq!([second.mat[4], second.mat[5]], [24.0, 12.0]);
+    }
+
+    /// A tile only keeps what it could show; everything else is dropped before it reaches a draw call.
+    #[test]
+    fn a_cropped_scene_drops_items_that_miss_it() {
+        let mut scene = Scene::new(200, 200);
+        scene.push(plain(10.0, 10.0, 20.0, 20.0, Paint::Solid(Rgba::new(0.0, 0.0, 0.0, 1.0))));
+        scene.push(plain(150.0, 150.0, 20.0, 20.0, Paint::Solid(Rgba::new(0.0, 0.0, 0.0, 1.0))));
+        // Straddles the crop's right edge: half of it still paints.
+        scene.push(plain(60.0, 4.0, 20.0, 20.0, Paint::Solid(Rgba::new(0.0, 0.0, 0.0, 1.0))));
+
+        let tile = scene.cropped(0, 0, 64, 64);
+        assert_eq!(tile.items.len(), 2);
+        let kept: Vec<f32> = tile
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Shape(s) => s.mat[4],
+                _ => panic!("shape"),
+            })
+            .collect();
+        assert_eq!(kept, [10.0, 60.0]);
+    }
+
+    /// Groups and masks own their children, so cropping shifts them recursively.
+    #[test]
+    fn a_cropped_group_moves_its_bounds_and_children() {
+        let mut scene = Scene::new(200, 200);
+        scene.push_group(GroupNode {
+            items: vec![Item::Shape(plain(30.0, 30.0, 10.0, 10.0, Paint::Solid(Rgba::new(0.0, 0.0, 0.0, 1.0))))],
+            opacity: 0.5,
+            blend: BlendMode::Normal,
+            bounds: [30.0, 30.0, 10.0, 10.0],
+        });
+        let tile = scene.cropped(20, 24, 64, 64);
+        let Item::Group(group) = &tile.items[0] else { panic!("group") };
+        assert_eq!(group.bounds, [10.0, 6.0, 10.0, 10.0]);
+        let Item::Shape(child) = &group.items[0] else { panic!("child") };
+        assert_eq!([child.mat[4], child.mat[5]], [10.0, 6.0]);
     }
 
     #[test]

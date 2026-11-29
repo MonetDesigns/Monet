@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_gpu::doc_scene;
+use figcraft_gpu::pipeline_backend::GpuBackend;
 use figcraft_gpu::render::Renderer;
+use figcraft_pipeline::RenderBackend;
 use figcraft_gpu::scene::{Scene, Viewport};
 use figcraft_render::{Options, View, render_view};
 
@@ -157,5 +159,57 @@ fn performance_baseline() {
                 scene.unsupported_features().len()
             );
         }
+    }
+
+    // D. The tiled executor: one document build per frame, one submit per tile. The 800-rect
+    // document has no effect that reads across a tile edge, so it exercises the tile path end to end
+    // (the real documents still opt out through `has_tile_unsafe_effects`).
+    let (doc, page) = make_800_rects();
+    let doc = std::sync::Arc::new(doc);
+    let whole_request =
+        figcraft_pipeline::RenderRequest::canvas(doc.clone(), page, figcraft_pipeline::ViewSpec::new((0.0, 0.0), 1.0, GLASS_W, GLASS_H));
+    if let Some(mut backend) = GpuBackend::new() {
+        let _ = backend.render(&whole_request).expect("whole warmup");
+        let mut whole_times = Vec::new();
+        let mut whole_build = Duration::ZERO;
+        for _ in 0..5 {
+            let started = Instant::now();
+            let out = backend.render(&whole_request).expect("whole frame");
+            whole_times.push(started.elapsed());
+            whole_build = out.stats.build;
+        }
+        println!(
+            "PERF D whole gpu p50={:.1}ms p90={:.1}ms build={:.2}ms",
+            pct(whole_times.clone(), 0.5),
+            pct(whole_times.clone(), 0.9),
+            whole_build.as_secs_f64() * 1000.0
+        );
+
+        let mut tiled_request = whole_request.clone();
+        tiled_request.tiles =
+            figcraft_pipeline::TilePolicy::Tiled(figcraft_pipeline::TileConfig { side: 512, bleed: 32, max_tiles: 4096 });
+        let _ = backend.render(&tiled_request).expect("tiled warmup");
+        let mut tiled_times = Vec::new();
+        let mut stats = figcraft_pipeline::RenderStats::default();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let out = backend.render(&tiled_request).expect("tiled frame");
+            tiled_times.push(started.elapsed());
+            stats = out.stats;
+        }
+        let tiled = backend.render(&tiled_request).expect("tiled frame");
+        let whole = backend.render(&whole_request).expect("whole frame");
+        println!(
+            "PERF D tiled side=512 bleed=32 tiles={} submits={} build={:.2}ms render={:.1}ms p50={:.1}ms p90={:.1}ms same={}",
+            stats.tiles_total,
+            stats.submits,
+            stats.build.as_secs_f64() * 1000.0,
+            stats.render.as_secs_f64() * 1000.0,
+            pct(tiled_times.clone(), 0.5),
+            pct(tiled_times.clone(), 0.9),
+            tiled.image == whole.image
+        );
+    } else {
+        println!("PERF D gpu skipped=no-adapter");
     }
 }
