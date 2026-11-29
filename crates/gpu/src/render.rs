@@ -37,34 +37,76 @@ const MAX_OFFSCREEN_BYTES: u64 = 512 * 1024 * 1024;
 /// from turning into tens of billions of texture reads. Larger blurs stay on the CPU.
 const MAX_BLUR_SIGMA: f32 = 128.0;
 
-/// The WGSL for one pass. `MONET_SHADER_DIR` overrides the built-in file by name, so an effect's
-/// implementation can be replaced without rebuilding the crate; a missing or unreadable override
-/// falls back to the embedded copy rather than failing the frame.
-fn wgsl(name: &str) -> String {
+/// Renderer shader names. The `.wgsl` files in `src/shaders/` are the single source of truth;
+/// there is no embedded copy anymore, so an edit to a file shows up without rebuilding the crate.
+/// Packaging stages exactly this list next to the executable.
+pub const RENDERER_SHADERS: [&str; 16] = [
+    "shape.wgsl",
+    "mesh.wgsl",
+    "blur.wgsl",
+    "blur_compute.wgsl",
+    "rect_blur.wgsl",
+    "shadow.wgsl",
+    "inner.wgsl",
+    "backdrop.wgsl",
+    "glass.wgsl",
+    "noise.wgsl",
+    "texture.wgsl",
+    "progressive.wgsl",
+    "composite.wgsl",
+    "mask.wgsl",
+    "blend.wgsl",
+    "resample.wgsl",
+];
+
+/// Where to look for renderer `.wgsl` files, in order: `$MONET_SHADER_DIR`, the working
+/// directory's `assets/shaders` (the documented folder), the packaged app's
+/// `Contents/Resources/assets/shaders`, the folder next to the executable (and its repository
+/// ancestor), then the crate's own `src/shaders` for a development checkout.
+fn shader_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("MONET_SHADER_DIR") {
-        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join(name)) {
-            return text;
+        let p = std::path::PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p);
         }
     }
-    match name {
-        "shape.wgsl" => include_str!("shaders/shape.wgsl").to_string(),
-        "mesh.wgsl" => include_str!("shaders/mesh.wgsl").to_string(),
-        "blur.wgsl" => include_str!("shaders/blur.wgsl").to_string(),
-        "blur_compute.wgsl" => include_str!("shaders/blur_compute.wgsl").to_string(),
-        "rect_blur.wgsl" => include_str!("shaders/rect_blur.wgsl").to_string(),
-        "shadow.wgsl" => include_str!("shaders/shadow.wgsl").to_string(),
-        "inner.wgsl" => include_str!("shaders/inner.wgsl").to_string(),
-        "backdrop.wgsl" => include_str!("shaders/backdrop.wgsl").to_string(),
-        "glass.wgsl" => include_str!("shaders/glass.wgsl").to_string(),
-        "noise.wgsl" => include_str!("shaders/noise.wgsl").to_string(),
-        "texture.wgsl" => include_str!("shaders/texture.wgsl").to_string(),
-        "progressive.wgsl" => include_str!("shaders/progressive.wgsl").to_string(),
-        "composite.wgsl" => include_str!("shaders/composite.wgsl").to_string(),
-        "mask.wgsl" => include_str!("shaders/mask.wgsl").to_string(),
-        "blend.wgsl" => include_str!("shaders/blend.wgsl").to_string(),
-        "resample.wgsl" => include_str!("shaders/resample.wgsl").to_string(),
-        other => panic!("no built-in WGSL named {other}"),
+    let cwd = std::env::current_dir().unwrap_or_default();
+    dirs.push(cwd.join("assets").join("shaders"));
+    if let Ok(exe) = std::env::current_exe() {
+        // The packaged macOS app keeps the shaders under Contents/Resources, two levels above
+        // Contents/MacOS where the executable sits.
+        if let Some(resources) = exe.parent().and_then(|macos| macos.parent()) {
+            dirs.push(resources.join("Resources").join("assets").join("shaders"));
+            dirs.push(resources.join("assets").join("shaders"));
+        }
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("assets").join("shaders"));
+            dirs.push(parent.join("../../../assets/shaders"));
+        }
     }
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dirs.push(manifest.join("src").join("shaders"));
+    dirs.push(manifest.join("../../assets/shaders"));
+    dirs
+}
+
+/// Read one renderer shader from disk. `None` when no existing candidate holds the file; the
+/// caller treats that like an unusable adapter and renders the frame on the CPU instead.
+fn wgsl(name: &str) -> Option<String> {
+    let mut tried: Vec<std::path::PathBuf> = Vec::new();
+    for dir in shader_dirs() {
+        if !dir.is_dir() {
+            continue;
+        }
+        let p = dir.join(name);
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            return Some(text);
+        }
+        tried.push(p);
+    }
+    eprintln!("[gpu] shader {name} not found in: {}", tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "));
+    None
 }
 
 /// How many of a shadow's blur passes to record (one per axis). A diagnostic only:
@@ -1189,69 +1231,69 @@ impl Renderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-shape"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("shape.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("shape.wgsl")?.into()),
         });
         let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-mesh"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("mesh.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("mesh.wgsl")?.into()),
         });
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blur"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("blur.wgsl")?.into()),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-shadow"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("shadow.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("shadow.wgsl")?.into()),
         });
         let inner_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-inner-shadow"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("inner.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("inner.wgsl")?.into()),
         });
         let backdrop_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-backdrop"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("backdrop.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("backdrop.wgsl")?.into()),
         });
         let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-glass"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("glass.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("glass.wgsl")?.into()),
         });
         let noise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-noise"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("noise.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("noise.wgsl")?.into()),
         });
         let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-texture"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("texture.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("texture.wgsl")?.into()),
         });
         let progressive_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-progressive"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("progressive.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("progressive.wgsl")?.into()),
         });
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-composite"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("composite.wgsl")?.into()),
         });
         let mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-mask"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("mask.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("mask.wgsl")?.into()),
         });
         let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blend"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("blend.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("blend.wgsl")?.into()),
         });
         let resample_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-resample"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("resample.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("resample.wgsl")?.into()),
         });
         let blur_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blur-compute"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("blur_compute.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("blur_compute.wgsl")?.into()),
         });
         // Not a pipeline yet: this module is the ported reference of Figma's rounded-rectangle blur.
-        // Building it here keeps its WGSL under the compiler, so the port cannot rot silently.
+        // Loading it at startup means a missing or stale file surfaces here instead of rotting silently.
         let _rect_blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-rect-blur"),
-            source: wgpu::ShaderSource::Wgsl(wgsl("rect_blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl("rect_blur.wgsl")?.into()),
         });
 
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4078,7 +4120,7 @@ pub fn affine_of(m: [f32; 6]) -> Affine {
 
 #[cfg(test)]
 mod tests {
-    use super::{backdrop_divisor, group_target_rect, tent_radius};
+    use super::{RENDERER_SHADERS, backdrop_divisor, group_target_rect, tent_radius, wgsl};
 
     #[test]
     fn group_bounds_snap_to_whole_pixels_and_clamp_to_the_frame() {
@@ -4120,5 +4162,16 @@ mod tests {
         assert_eq!(backdrop_divisor(4_000.0), 32);
         assert_eq!(backdrop_divisor(4_096.0), 32);
         assert_eq!(backdrop_divisor(4_096.1), 64);
+    }
+
+    #[test]
+    fn every_renderer_shader_is_a_file_in_the_source_tree() {
+        // The crate embeds no copy: each name must exist next to the source so a development
+        // checkout resolves it, and packaging copies this same list next to the executable.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("shaders");
+        for name in RENDERER_SHADERS {
+            assert!(dir.join(name).is_file(), "{name} missing from {dir}", dir = dir.display());
+            assert!(wgsl(name).is_some(), "loader could not resolve {name}");
+        }
     }
 }

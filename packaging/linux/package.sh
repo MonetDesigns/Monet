@@ -68,6 +68,10 @@ for bin in "${BINS[@]}"; do
   install -Dm755 "$BIN/$bin" "$STAGE/usr/bin/$bin"
   "${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/$bin" 2>/dev/null || true
 done
+# The GPU renderer reads its WGSL passes from disk next to the binary (no embedded copy);
+# without them every frame falls back to the CPU.
+mkdir -p "$STAGE/usr/bin/assets/shaders"
+cp "$ROOT"/crates/gpu/src/shaders/*.wgsl "$STAGE/usr/bin/assets/shaders/"
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 install -Dm644 "$HERE/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.xml"
 mkdir -p "$STAGE/usr/share/metainfo"

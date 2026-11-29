@@ -20,7 +20,11 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/MonetDesigns/Monet/discussions" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
-      <Directory Id="INSTALLFOLDER" Name="Monet" />
+      <Directory Id="INSTALLFOLDER" Name="Monet">
+        <Directory Id="ShaderAssetsDir" Name="assets">
+          <Directory Id="RendererShadersDir" Name="shaders" />
+        </Directory>
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
 
@@ -30,6 +34,7 @@
       <?if $(var.HasCraftFontLicences) = 1 ?>
       <ComponentGroupRef Id="CraftFontLicences" />
       <?endif?>
+      <ComponentGroupRef Id="RendererShaders" />
       <ComponentGroupRef Id="MonetFiles" />
     </Feature>
 
@@ -64,6 +69,11 @@
       <Files Include="$(var.DocsDir)\**" />
     </ComponentGroup>
     <?endif?>
+    <!-- The GPU renderer reads its WGSL passes from disk (no embedded copy); without them every
+         frame falls back to the CPU. package.ps1 stages the same folder into the portable ZIP. -->
+    <ComponentGroup Id="RendererShaders" Directory="RendererShadersDir">
+      <Files Include="$(var.BinDir)\assets\shaders\*.wgsl" />
+    </ComponentGroup>
     <ComponentGroup Id="MonetFiles" Directory="INSTALLFOLDER">
       <Component Id="MonetApp" Guid="238228C3-4C1D-4B33-8C5D-C31B65BC2DA4">
         <File Id="MonetNotice" Source="$(var.BinDir)\NOTICE" KeyPath="no" />

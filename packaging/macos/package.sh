@@ -139,10 +139,14 @@ cp "$WORK/Monet.icns" "$APP/Contents/Resources/Monet.icns"
 # material are read from files, not compiled into the binary. They must live at the standard
 # Contents/Resources path, which crates/devices, crates/abr and ui-gpui also look for.
 mkdir -p "$APP/Contents/Resources/assets"
-rm -rf "$APP/Contents/Resources/assets/devices" "$APP/Contents/Resources/assets/brushes" "$APP/Contents/Resources/assets/wgsl"
+rm -rf "$APP/Contents/Resources/assets/devices" "$APP/Contents/Resources/assets/brushes" "$APP/Contents/Resources/assets/wgsl" "$APP/Contents/Resources/assets/shaders"
 cp -R "$ROOT/assets/devices" "$APP/Contents/Resources/assets/devices"
 cp -R "$ROOT/assets/brushes" "$APP/Contents/Resources/assets/brushes"
 cp -R "$ROOT/assets/wgsl" "$APP/Contents/Resources/assets/wgsl"
+# The renderer's own WGSL passes are read from disk too (crates/gpu/src/shaders is the single
+# source, no embedded copy); without them every frame falls back to the CPU.
+mkdir -p "$APP/Contents/Resources/assets/shaders"
+cp "$ROOT"/crates/gpu/src/shaders/*.wgsl "$APP/Contents/Resources/assets/shaders/"
 cp "$ROOT/NOTICE" "$APP/Contents/Resources/"
 # NOTICE points at ATTRIBUTION.md for third-party assets; ship the table with it.
 cp "$ROOT/ATTRIBUTION.md" "$APP/Contents/Resources/"

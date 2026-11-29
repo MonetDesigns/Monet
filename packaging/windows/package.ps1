@@ -99,6 +99,15 @@ Copy-Item -LiteralPath (Join-Path $Root 'NOTICE') -Destination $Stage
 $Exes = $Bins | ForEach-Object { "$_.exe" }
 foreach ($exe in $Exes) { Copy-Item (Join-Path $Bin $exe) $Stage }
 
+# The GPU renderer reads its WGSL passes from disk at startup (crates\gpu\src\shaders is the
+# single source, there is no embedded copy); without them every frame falls back to the CPU.
+$Shaders = Join-Path $Root 'crates\gpu\src\shaders'
+if (-not (Test-Path $Shaders)) { throw "renderer shaders missing: $Shaders" }
+$ShaderStage = Join-Path $Stage 'assets\shaders'
+New-Item -ItemType Directory -Force -Path $ShaderStage | Out-Null
+Copy-Item (Join-Path $Shaders '*.wgsl') $ShaderStage
+if ((Get-ChildItem $ShaderStage -Filter '*.wgsl').Count -lt 16) { throw "assets\shaders staged fewer than the 16 renderer WGSL files" }
+
 $SignFiles = @($Exes | ForEach-Object { Join-Path $Stage $_ })
 & (Join-Path $PSScriptRoot 'sign.ps1') @SignFiles
 
@@ -182,6 +191,7 @@ foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Portable }
 }
+Copy-Item -Recurse -Force $ShaderStage (Join-Path $Portable 'assets\shaders')
 # Builds made with craft-fonts (CRAFT_FONTS_DIR, all official releases) embed its OFL-1.1 fonts:
 # ship each font's licence as OFL-<family-dir>.txt.
 if ($env:CRAFT_FONTS_DIR) {
