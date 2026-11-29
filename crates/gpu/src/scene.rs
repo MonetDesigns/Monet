@@ -367,6 +367,180 @@ pub struct MaskNode {
     pub kind: MaskKind,
 }
 
+/// The explicit painter's-order key. `order` is assigned once, in pre-order, and is never re-sorted:
+/// tile culling, batching and caching must preserve it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ZKey {
+    pub order: u64,
+    pub depth: u16,
+    /// Index within the parent list, for diagnostics only.
+    pub child: u16,
+}
+
+/// Identity of one isolated layer in a frame. Groups and masks get one; draws inherit their parent's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerId(pub u32);
+
+/// Why a layer exists. Z0 keeps every `GroupNode`/`MaskNode` isolated, matching the old renderer;
+/// later slices may flatten a group that does not need isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerReason {
+    Group,
+    Mask,
+}
+
+/// Diagnostics and cache metadata for a layer. Execution follows [`PaintNode`], not this table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerInfo {
+    pub id: LayerId,
+    pub z: ZKey,
+    pub parent: Option<LayerId>,
+    pub reason: LayerReason,
+    pub opacity: f32,
+    pub blend: BlendMode,
+}
+
+/// One node in the painter's-order tree. `layer` is the innermost isolated layer it draws into.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintNode {
+    pub z: ZKey,
+    pub layer: Option<LayerId>,
+    pub kind: PaintKind,
+}
+
+/// A leaf draw, or an isolated layer with its children. `Item::Group`/`Item::Mask` never appear as
+/// leaves; they become `Layer`/`Mask` so the boundary is explicit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PaintKind {
+    Draw(Item),
+    Layer(LayerPlan),
+    Mask(MaskPlan),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerPlan {
+    pub info: LayerId,
+    pub opacity: f32,
+    pub blend: BlendMode,
+    pub children: Vec<PaintNode>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskPlan {
+    pub info: LayerId,
+    pub kind: MaskKind,
+    pub content: Vec<PaintNode>,
+    pub mask: Vec<PaintNode>,
+}
+
+#[derive(Default)]
+struct PaintTreeBuilder {
+    next_order: u64,
+    next_layer: u32,
+    layers: Vec<LayerInfo>,
+}
+
+impl PaintTreeBuilder {
+    fn next_key(&mut self, depth: u16, child: usize) -> ZKey {
+        let order = self.next_order;
+        self.next_order += 1;
+        ZKey { order, depth, child: u16::try_from(child).unwrap_or(u16::MAX) }
+    }
+
+    fn next_layer(&mut self) -> LayerId {
+        let id = LayerId(self.next_layer);
+        self.next_layer += 1;
+        id
+    }
+
+    fn build(&mut self, items: &[Item], depth: u16, parent: Option<LayerId>) -> Vec<PaintNode> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(child, item)| {
+                let z = self.next_key(depth, child);
+                let child_depth = depth.saturating_add(1);
+                match item {
+                    Item::Group(group) => {
+                        let id = self.next_layer();
+                        self.layers.push(LayerInfo {
+                            id,
+                            z,
+                            parent,
+                            reason: LayerReason::Group,
+                            opacity: group.opacity,
+                            blend: group.blend,
+                        });
+                        let children = self.build(&group.items, child_depth, Some(id));
+                        PaintNode {
+                            z,
+                            layer: Some(id),
+                            kind: PaintKind::Layer(LayerPlan {
+                                info: id,
+                                opacity: group.opacity,
+                                blend: group.blend,
+                                children,
+                            }),
+                        }
+                    }
+                    Item::Mask(mask) => {
+                        let id = self.next_layer();
+                        self.layers.push(LayerInfo {
+                            id,
+                            z,
+                            parent,
+                            reason: LayerReason::Mask,
+                            opacity: 1.0,
+                            blend: BlendMode::Normal,
+                        });
+                        let content = self.build(&mask.content, child_depth, Some(id));
+                        let mask_items = self.build(&mask.mask, child_depth, Some(id));
+                        PaintNode {
+                            z,
+                            layer: Some(id),
+                            kind: PaintKind::Mask(MaskPlan { info: id, kind: mask.kind, content, mask: mask_items }),
+                        }
+                    }
+                    draw => PaintNode { z, layer: parent, kind: PaintKind::Draw(draw.clone()) },
+                }
+            })
+            .collect()
+    }
+}
+
+fn items_from_paint_nodes(nodes: &[PaintNode]) -> Vec<Item> {
+    nodes
+        .iter()
+        .map(|node| match &node.kind {
+            PaintKind::Draw(item) => item.clone(),
+            PaintKind::Layer(layer) => Item::Group(GroupNode {
+                items: items_from_paint_nodes(&layer.children),
+                opacity: layer.opacity,
+                blend: layer.blend,
+            }),
+            PaintKind::Mask(mask) => Item::Mask(MaskNode {
+                content: items_from_paint_nodes(&mask.content),
+                mask: items_from_paint_nodes(&mask.mask),
+                kind: mask.kind,
+            }),
+        })
+        .collect()
+}
+
+fn collect_z_keys(nodes: &[PaintNode], out: &mut Vec<ZKey>) {
+    for node in nodes {
+        out.push(node.z);
+        match &node.kind {
+            PaintKind::Draw(_) => {}
+            PaintKind::Layer(layer) => collect_z_keys(&layer.children, out),
+            PaintKind::Mask(mask) => {
+                collect_z_keys(&mask.content, out);
+                collect_z_keys(&mask.mask, out);
+            }
+        }
+    }
+}
+
 /// A feature this milestone cannot draw. Its presence sends the **whole frame** to the CPU.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unsupported {
@@ -401,17 +575,61 @@ pub struct Scene {
     pub height: u32,
     /// The background, straight (non-premultiplied) sRGB.
     pub clear: Rgba,
+    /// The old painter's-order list. Z0 keeps it as the authoritative adapter; the renderer still
+    /// consumes it until the tile executor switches to `root`.
     pub items: Vec<Item>,
+    /// The document Z order, carried explicitly: pre-order keys and isolated layer boundaries.
+    /// `rebuild_paint_tree` fills this from `items`; tile/batch code must preserve it.
+    pub root: Vec<PaintNode>,
+    /// Diagnostics/index for `root`; execution must follow the tree, not this table.
+    pub layers: Vec<LayerInfo>,
     unsupported: Vec<Unsupported>,
 }
 
 impl Scene {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, clear: Rgba::TRANSPARENT, items: Vec::new(), unsupported: Vec::new() }
+        Self {
+            width,
+            height,
+            clear: Rgba::TRANSPARENT,
+            items: Vec::new(),
+            root: Vec::new(),
+            layers: Vec::new(),
+            unsupported: Vec::new(),
+        }
     }
 
     pub fn with_clear(width: u32, height: u32, clear: Rgba) -> Self {
-        Self { width, height, clear, items: Vec::new(), unsupported: Vec::new() }
+        Self {
+            width,
+            height,
+            clear,
+            items: Vec::new(),
+            root: Vec::new(),
+            layers: Vec::new(),
+            unsupported: Vec::new(),
+        }
+    }
+
+    /// Rebuild the explicit Z tree from `items`. The order is the document/layer-list order; no
+    /// sorting happens here.
+    pub fn rebuild_paint_tree(&mut self) {
+        let mut builder = PaintTreeBuilder::default();
+        self.root = builder.build(&self.items, 0, None);
+        self.layers = builder.layers;
+    }
+
+    /// The old `items` view, reconstructed from the Z tree. Z0 uses this to prove the adapter is a
+    /// lossless round trip before the renderer switches over.
+    pub fn items_from_paint_tree(&self) -> Vec<Item> {
+        items_from_paint_nodes(&self.root)
+    }
+
+    /// Pre-order `ZKey`s; strictly increasing when the tree is valid.
+    pub fn paint_order(&self) -> Vec<ZKey> {
+        let mut out = Vec::new();
+        collect_z_keys(&self.root, &mut out);
+        out
     }
 
     /// Collapse a run of consecutive, same-paint, axis-aligned plain rectangles that **abut** along an
@@ -604,6 +822,7 @@ impl Scene {
             i = j;
         }
         self.items = out;
+        self.rebuild_paint_tree();
     }
 
     pub fn push(&mut self, node: ShapeNode) {
@@ -872,6 +1091,50 @@ mod tests {
             clip: Clip::NONE,
             opacity: 1.0,
         }
+    }
+
+    #[test]
+    fn paint_tree_round_trips_items_and_keeps_layer_boundaries() {
+        let green = Paint::Solid(Rgba::new(0.2, 0.6, 0.4, 1.0));
+        let mut s = Scene::new(100, 100);
+        s.push(plain(0.0, 0.0, 10.0, 10.0, green.clone()));
+        let group = GroupNode {
+            items: vec![
+                Item::Shape(plain(20.0, 20.0, 10.0, 10.0, green.clone())),
+                Item::Mask(MaskNode {
+                    content: vec![Item::Shape(plain(30.0, 30.0, 10.0, 10.0, green.clone()))],
+                    mask: vec![Item::Shape(plain(32.0, 32.0, 4.0, 4.0, green.clone()))],
+                    kind: MaskKind::Alpha,
+                }),
+            ],
+            opacity: 0.5,
+            blend: BlendMode::Multiply,
+        };
+        s.push_group(group);
+        s.rebuild_paint_tree();
+
+        // The Z tree is a lossless adapter: the old `items` view comes back byte-for-byte equal.
+        assert_eq!(s.items_from_paint_tree(), s.items);
+
+        let order = s.paint_order();
+        assert_eq!(order.len(), 6, "draw + group + child draw + mask + content + mask");
+        assert_eq!(order.iter().map(|z| z.order).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+        assert!(order.windows(2).all(|pair| pair[0].order < pair[1].order));
+
+        assert_eq!(s.layers.len(), 2, "the group and its mask are isolated layers");
+        assert_eq!(s.layers[0].reason, LayerReason::Group);
+        assert_eq!(s.layers[0].parent, None);
+        assert_eq!(s.layers[0].opacity, 0.5);
+        assert_eq!(s.layers[0].blend, BlendMode::Multiply);
+        assert_eq!(s.layers[1].reason, LayerReason::Mask);
+        assert_eq!(s.layers[1].parent, Some(s.layers[0].id));
+        assert_eq!(s.layers[1].z.order, 3, "the mask sits inside the group, after its sibling draw");
+
+        // The tree itself, not the diagnostics table, is the authority.
+        let PaintKind::Layer(group_node) = &s.root[1].kind else { panic!("root[1] must be the group layer") };
+        assert_eq!(group_node.info, s.layers[0].id);
+        let PaintKind::Mask(mask_node) = &group_node.children[1].kind else { panic!("the group's second child is the mask") };
+        assert_eq!(mask_node.info, s.layers[1].id);
     }
 
     #[test]
