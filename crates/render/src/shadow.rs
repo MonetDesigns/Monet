@@ -242,7 +242,7 @@ pub fn inner_shadow(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, s: 
     // the shape casts shadow inwards, from every edge. The shape itself (not the layer's box)
     // decides what is outside: the layer can be cropped (to a render band or the view) where the
     // shape carries on.
-    let reach = s.radius.abs() / 2.0 * scale * 3.0 + spread.abs() * scale * SPREAD_MITER_LIMIT + dx.abs().max(dy.abs());
+    let reach = s.radius.abs() / 2.0 * scale * 2.0 + spread.abs() * scale * SPREAD_MITER_LIMIT + dx.abs().max(dy.abs());
     let pad = if reach.is_finite() { reach.ceil().clamp(0.0, 2048.0) as u32 + 2 } else { 2 };
     let at = Affine::translate((f64::from(pad) + dx, f64::from(pad) + dy)) * xf;
     let big = spread_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2)?;
@@ -258,7 +258,7 @@ pub fn inner_shadow_of(cover: &Pixmap, scale: f64, s: &Shadow) -> Option<Pixmap>
     if !(dx.is_finite() && dy.is_finite()) {
         return None;
     }
-    let reach = s.radius.abs() / 2.0 * scale * 3.0 + spread.abs() + dx.abs().max(dy.abs());
+    let reach = s.radius.abs() / 2.0 * scale * 2.0 + spread.abs() + dx.abs().max(dy.abs());
     let pad = if reach.is_finite() { reach.ceil().clamp(0.0, 2048.0) as u32 + 2 } else { 2 };
     let at = i32::try_from(pad).ok()?;
     let mut big = Pixmap::new(cover.width() + pad * 2, cover.height() + pad * 2)?;
