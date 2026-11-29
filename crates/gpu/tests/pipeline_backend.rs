@@ -8,7 +8,7 @@ use std::sync::Arc;
 use figcraft_doc::{Document, NodeKind};
 use figcraft_gpu::pipeline_backend::GpuBackend;
 use figcraft_gpu::scene::Viewport;
-use figcraft_pipeline::{RenderBackend, RenderError, RenderRequest, ViewSpec};
+use figcraft_pipeline::{RenderBackend, RenderError, RenderRequest, TileConfig, TilePolicy, ViewSpec};
 
 fn doc() -> Arc<Document> {
     let mut doc = Document::new("gpu-backend");
@@ -37,6 +37,29 @@ fn adapter_matches_the_raw_renderer_and_reports_stats() {
     let mut renderer = figcraft_gpu::render::Renderer::new().expect("the same adapter is available");
     let raw = renderer.render(&scene).expect("the raw renderer draws the page");
     assert_eq!(out.image.data, raw, "the adapter must not change a pixel");
+}
+
+#[test]
+fn a_tiled_request_returns_the_same_image_and_each_tile() {
+    let doc = doc();
+    let page = doc.pages[0];
+    let mut whole_request = RenderRequest::canvas(doc.clone(), page, ViewSpec::new((0.0, 0.0), 2.0, 240, 160));
+    let Some(mut backend) = GpuBackend::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let whole = backend.render(&whole_request).expect("whole frame");
+
+    whole_request.tiles = TilePolicy::Tiled(TileConfig { side: 64, bleed: 8, max_tiles: 64 });
+    let tiled = backend.render(&whole_request).expect("tiled frame");
+    assert_eq!(tiled.image, whole.image, "tiling must not change the assembled pixels");
+    assert_eq!(tiled.stats.tiles_total, 12, "240×160 at 64 pixels is 4×3 tiles");
+    assert_eq!(tiled.stats.tiles_drawn, 12);
+    assert_eq!(tiled.stats.submits, 12);
+    assert_eq!(tiled.tiles.len(), 12);
+    assert_eq!(tiled.tiles[0].key.x, 0);
+    assert_eq!(tiled.tiles[0].key.y, 0);
+    assert_eq!(tiled.tiles[0].image.width, 64);
 }
 
 #[test]

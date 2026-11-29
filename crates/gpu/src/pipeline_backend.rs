@@ -6,7 +6,9 @@
 
 use std::time::Instant;
 
-use figcraft_pipeline::{ImageData, RenderBackend, RenderError as PipelineError, RenderOutput, RenderRequest, RenderScope, RenderStats};
+use figcraft_pipeline::{
+    ImageData, RenderBackend, RenderError as PipelineError, RenderOutput, RenderRequest, RenderScope, RenderStats, TileImage, TilePlan, TilePolicy,
+};
 
 use crate::scene::Viewport;
 
@@ -27,15 +29,18 @@ impl GpuBackend {
         Viewport { origin: request.view.origin, scale: request.view.scale, width: request.view.width, height: request.view.height }
     }
 
-    fn scene(request: &RenderRequest) -> Result<crate::scene::Scene, PipelineError> {
-        let viewport = Self::viewport(request);
+    fn scene_at(request: &RenderRequest, viewport: Viewport) -> Result<crate::scene::Scene, PipelineError> {
         match &request.scope {
             RenderScope::Page(_) | RenderScope::Region(_) => Ok(crate::doc_scene::build(&request.document, request.page, &viewport)),
             RenderScope::Node(id) => Ok(crate::doc_scene::build_subtree(&request.document, *id, &viewport)),
-            RenderScope::Selection(_) => Err(PipelineError::Unsupported(
-                "the GPU backend does not yet compose a multi-node selection in one frame".into(),
-            )),
+            RenderScope::Selection(_) => {
+                Err(PipelineError::Unsupported("the GPU backend does not yet compose a multi-node selection in one frame".into()))
+            }
         }
+    }
+
+    fn scene(request: &RenderRequest) -> Result<crate::scene::Scene, PipelineError> {
+        Self::scene_at(request, Self::viewport(request))
     }
 
     fn map_error(error: crate::render::RenderError) -> PipelineError {
@@ -55,15 +60,26 @@ impl GpuBackend {
 impl RenderBackend for GpuBackend {
     fn render(&mut self, request: &RenderRequest) -> Result<RenderOutput, PipelineError> {
         request.validate()?;
+        let plan = TilePlan::new(
+            request.view.width,
+            request.view.height,
+            request.tiles,
+            request.revision,
+            request.page,
+            scope_tag(&request.scope),
+            request.view.scale,
+            u8::from(request.quality == figcraft_pipeline::Quality::Exact),
+            material_tag(request.materials),
+        )?;
+        if let TilePolicy::Tiled(_) = request.tiles {
+            return self.render_tiles(request, plan);
+        }
+
         let build_started = Instant::now();
         let scene = Self::scene(request)?;
         let build = build_started.elapsed();
         if !scene.is_supported() {
-            let features: Vec<String> = scene
-                .unsupported_features()
-                .iter()
-                .map(|item| format!("{}: {}", item.feature, item.detail))
-                .collect();
+            let features: Vec<String> = scene.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
             return Err(PipelineError::Unsupported(features.join(", ")));
         }
         let render_started = Instant::now();
@@ -72,5 +88,102 @@ impl RenderBackend for GpuBackend {
         let image = ImageData::premultiplied_rgba8(scene.width, scene.height, pixels)?;
         let stats = RenderStats { build, render, tiles_total: 1, tiles_drawn: 1, submits: 1, ..RenderStats::default() };
         Ok(RenderOutput::whole(image, stats))
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl GpuBackend {
+    /// R3.1/R3.2's first executor: the plan decides the grid; each tile is built at its own
+    /// viewport (expanded by the bleed) and cropped back before it is copied into the full image.
+    /// The tiles are correct at canvas quality; exact effects whose reach exceeds the configured
+    /// bleed still need R3's tile-local target stack.
+    fn render_tiles(&mut self, request: &RenderRequest, plan: TilePlan) -> Result<RenderOutput, PipelineError> {
+        let full = Self::scene(request)?;
+        if !full.is_supported() {
+            let features: Vec<String> = full.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
+            return Err(PipelineError::Unsupported(features.join(", ")));
+        }
+        if full.has_tile_unsafe_effects() {
+            return Err(PipelineError::Unsupported("tiled-effect: effects read across tile bounds".into()));
+        }
+        let mut stats = RenderStats { tiles_total: plan.tiles.len() as u32, ..RenderStats::default() };
+        let mut image = vec![0u8; (plan.width as usize) * (plan.height as usize) * 4];
+        let mut tiles = Vec::with_capacity(plan.tiles.len());
+        for key in &plan.tiles {
+            let rect = key.rect(plan.width, plan.height);
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let bleed = plan.bleed;
+            let ex0 = rect.x.saturating_sub(bleed);
+            let ey0 = rect.y.saturating_sub(bleed);
+            let ex1 = (rect.x + rect.width + bleed).min(plan.width);
+            let ey1 = (rect.y + rect.height + bleed).min(plan.height);
+            let (ew, eh) = (ex1 - ex0, ey1 - ey0);
+            let view = Viewport {
+                origin: (
+                    request.view.origin.0 + f64::from(ex0) / request.view.scale,
+                    request.view.origin.1 + f64::from(ey0) / request.view.scale,
+                ),
+                scale: request.view.scale,
+                width: ew,
+                height: eh,
+            };
+            let build_started = Instant::now();
+            let scene = Self::scene_at(request, view)?;
+            stats.build += build_started.elapsed();
+            if !scene.is_supported() {
+                let features: Vec<String> = scene.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
+                return Err(PipelineError::Unsupported(features.join(", ")));
+            }
+            let render_started = Instant::now();
+            let pixels = self.renderer.render(&scene).map_err(Self::map_error)?;
+            stats.render += render_started.elapsed();
+            stats.tiles_drawn += 1;
+            stats.submits += 1;
+
+            let crop_x = (rect.x - ex0) as usize;
+            let crop_y = (rect.y - ey0) as usize;
+            let mut tile_data = vec![0u8; (rect.width as usize) * (rect.height as usize) * 4];
+            for row in 0..rect.height as usize {
+                let src = ((crop_y + row) * ew as usize + crop_x) * 4;
+                let dst = row * rect.width as usize * 4;
+                tile_data[dst..dst + rect.width as usize * 4].copy_from_slice(&pixels[src..src + rect.width as usize * 4]);
+            }
+            let tile_image = ImageData::premultiplied_rgba8(rect.width, rect.height, tile_data)?;
+            for row in 0..rect.height as usize {
+                let src = row * rect.width as usize * 4;
+                let dst = ((rect.y as usize + row) * plan.width as usize + rect.x as usize) * 4;
+                image[dst..dst + rect.width as usize * 4].copy_from_slice(&tile_image.data[src..src + rect.width as usize * 4]);
+            }
+            tiles.push(TileImage { key: *key, image: tile_image });
+        }
+        let image = ImageData::premultiplied_rgba8(plan.width, plan.height, image)?;
+        Ok(RenderOutput {
+            image,
+            tiles,
+            stats,
+            warnings: if plan.bleed == 0 { vec!["tiles have no bleed; effects that read outside a tile may seam".into()] } else { Vec::new() },
+        })
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn scope_tag(scope: &RenderScope) -> u64 {
+    match scope {
+        RenderScope::Page(id) => id.0,
+        RenderScope::Node(id) => id.0 ^ 0x9E37_79B9_7F4A_7C15,
+        RenderScope::Selection(ids) => ids.iter().fold(0xC2B2_AE3D_27D4_EB4F, |h, id| h.rotate_left(7) ^ id.0),
+        RenderScope::Region(rect) => rect.x0.to_bits() ^ rect.y0.to_bits().rotate_left(13) ^ rect.x1.to_bits().rotate_left(29) ^ rect.y1.to_bits().rotate_left(47),
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn material_tag(policy: figcraft_pipeline::MaterialPolicy) -> u8 {
+    match policy {
+        figcraft_pipeline::MaterialPolicy::Auto => 1,
+        figcraft_pipeline::MaterialPolicy::Direct => 2,
+        figcraft_pipeline::MaterialPolicy::Isolated => 3,
+        figcraft_pipeline::MaterialPolicy::Disabled => 0,
     }
 }
