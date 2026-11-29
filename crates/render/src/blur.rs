@@ -129,8 +129,9 @@ pub fn progressive(p: &mut Pixmap, s0: f64, s1: f64, a: Point, b: Point) {
     for (k, s) in lv.iter().enumerate() {
         let Some(Some([x0, y0, x1, y1])) = used.get(k).copied() else { continue };
         // A level is blurred only around the pixels that use it: a pixel's blur reads at most
-        // 3 sigma + 3 pixels away (see `crate::backdrop_reach`), so the result is exact.
-        let reach = (s * 3.0).ceil() as u32 + 3;
+        // The tent reaches 2 sigma = the blur radius device pixels out (see `crate::backdrop_reach`),
+        // so the result is exact.
+        let reach = (s * 2.0).ceil() as u32 + 1;
         let (cx, cy) = (x0.saturating_sub(reach), y0.saturating_sub(reach));
         let (cw, ch) = ((x1 + reach + 1).min(w) - cx, (y1 + reach + 1).min(h) - cy);
         let Some(mut level) = tiny_skia::IntRect::from_xywh(cx as i32, cy as i32, cw, ch).and_then(|r| p.clone_rect(r)) else { continue };

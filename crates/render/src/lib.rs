@@ -238,8 +238,8 @@ pub(crate) fn max_backdrop_blur(doc: &Document) -> f64 {
 
 /// How far (device pixels) a background blur of `radius` reads its backdrop at `scale`.
 pub(crate) fn backdrop_reach(radius: f64, scale: f64) -> f64 {
-    // The three box passes of a blur with sigma = radius / 2 reach at most 3 sigma + 3 pixels.
-    if radius > 0.0 { radius * 1.5 * scale + 3.0 } else { 0.0 }
+    // A tent blur with sigma = radius / 2 reaches exactly sigma * 2 = radius device pixels out.
+    if radius > 0.0 { radius * scale + 1.0 } else { 0.0 }
 }
 
 /// Renders started (bands of one render count once): glass keeps the shapes a later render asks
