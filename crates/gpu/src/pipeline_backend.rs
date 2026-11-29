@@ -98,7 +98,9 @@ impl GpuBackend {
     /// The tiles are correct at canvas quality; exact effects whose reach exceeds the configured
     /// bleed still need R3's tile-local target stack.
     fn render_tiles(&mut self, request: &RenderRequest, plan: TilePlan) -> Result<RenderOutput, PipelineError> {
+        let full_started = Instant::now();
         let full = Self::scene(request)?;
+        let full_build = full_started.elapsed();
         if !full.is_supported() {
             let features: Vec<String> = full.unsupported_features().iter().map(|item| format!("{}: {}", item.feature, item.detail)).collect();
             return Err(PipelineError::Unsupported(features.join(", ")));
@@ -106,7 +108,7 @@ impl GpuBackend {
         if full.has_tile_unsafe_effects() {
             return Err(PipelineError::Unsupported("tiled-effect: effects read across tile bounds".into()));
         }
-        let mut stats = RenderStats { tiles_total: plan.tiles.len() as u32, ..RenderStats::default() };
+        let mut stats = RenderStats { build: full_build, tiles_total: plan.tiles.len() as u32, ..RenderStats::default() };
         let mut image = vec![0u8; (plan.width as usize) * (plan.height as usize) * 4];
         let mut tiles = Vec::with_capacity(plan.tiles.len());
         for key in &plan.tiles {
