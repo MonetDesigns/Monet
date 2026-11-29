@@ -556,16 +556,27 @@ const ONE_SAMPLE_SPLIT_PX: f32 = 1.0 / 256.0;
 /// show: `k` under 0.001, or the channels under [`ONE_SAMPLE_SPLIT_PX`] apart (where the curve
 /// flattens out and the move is short).
 fn dispersed(frosted: &Pixmap, x: f32, y: f32, dx: f32, dy: f32, k: f32) -> [f32; 4] {
+    dispersed_scaled(frosted, 1.0, x, y, dx, dy, k)
+}
+
+/// [`dispersed`] when `frosted` holds the backdrop at `scale` pixels per layer pixel. A very large
+/// frost radius is visually smooth; keeping its mip/upsample/dither at full 10k resolution costs
+/// seconds and adds no visible detail, so the caller may build it at a fraction of the size.
+fn dispersed_scaled(frosted: &Pixmap, scale: f32, x: f32, y: f32, dx: f32, dy: f32, k: f32) -> [f32; 4] {
     if k < 0.001 || (dx * dx + dy * dy).sqrt() * k < ONE_SAMPLE_SPLIT_PX {
-        let s = sample(frosted, x + dx, y + dy);
+        let s = sample(frosted, (x + dx) * scale, (y + dy) * scale);
         return [s[0].min(s[3]), s[1].min(s[3]), s[2].min(s[3]), s[3]];
     }
-    dispersion_window(frosted, x, y, dx, dy, k)
+    dispersion_window_scaled(frosted, scale, x, y, dx, dy, k)
 }
 
 /// [`dispersed`]'s triangular window, every step sampled.
 fn dispersion_window(frosted: &Pixmap, x: f32, y: f32, dx: f32, dy: f32, k: f32) -> [f32; 4] {
-    let at = |s: f32| sample(frosted, x + dx * s, y + dy * s);
+    dispersion_window_scaled(frosted, 1.0, x, y, dx, dy, k)
+}
+
+fn dispersion_window_scaled(frosted: &Pixmap, scale: f32, x: f32, y: f32, dx: f32, dy: f32, k: f32) -> [f32; 4] {
+    let at = |s: f32| sample(frosted, (x + dx * s) * scale, (y + dy * s) * scale);
     let last = (DISPERSION_STEPS - 1) as f32;
     let (mut acc, mut sum) = ([0.0f32; 4], 0.0f32);
     for i in 1..DISPERSION_STEPS - 1 {
@@ -1115,7 +1126,27 @@ pub fn glass_with_bevel(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedR
             Geometry::Fields(fields, shift)
         }
     };
-    let frosted = frosted_backdrop(back, (g.frost * scale) as f32);
+    let frost_radius = (g.frost * scale) as f32;
+    // A frost radius above 1k px is already many pixels of low-pass: building the mip chain and
+    // the final upsample at the full padded 10k × 10k size costs seconds without a visible
+    // difference. Halve the working grid once or twice, then sample it bilinearly.
+    let frost_scale = if frost_radius > 2048.0 {
+        4.0
+    } else if frost_radius > 1024.0 {
+        2.0
+    } else {
+        1.0
+    };
+    let (frosted, frost_scale) = if frost_scale > 1.0 {
+        let sw = ((back.width() as f32) / frost_scale).ceil().max(1.0) as u32;
+        let sh = ((back.height() as f32) / frost_scale).ceil().max(1.0) as u32;
+        match upsample(back, sw, sh) {
+            Some(small) => (frosted_backdrop(&small, frost_radius / frost_scale), frost_scale),
+            None => (frosted_backdrop(back, frost_radius), 1.0),
+        }
+    } else {
+        (frosted_backdrop(back, frost_radius), 1.0)
+    };
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away
@@ -1139,7 +1170,7 @@ pub fn glass_with_bevel(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedR
             let (base, add) = if d >= depth + bevel {
                 // Past the curve nothing bends and no light falls (the rim light and the gradient
                 // are 0 there): the channels' samples are at the same point, so one sample.
-                (dispersed(&frosted, bx, by, 0.0, 0.0, 0.0), 0.0)
+                (dispersed_scaled(&frosted, frost_scale, bx, by, 0.0, 0.0, 0.0), 0.0)
             } else {
                 // The curve's outward direction: away from its core, turned by `splay` towards the
                 // way away from the centre (not renormalised: where the two part, the bend is less).
@@ -1155,7 +1186,7 @@ pub fn glass_with_bevel(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedR
                 // No refraction: nothing bends, so one sample (`dispersed` with no move).
                 let bend = bend_at(d, depth, bevel, refraction);
                 let k = if bend == 0.0 { 0.0 } else { dispersion };
-                let base = dispersed(&frosted, bx, by, -out_dir.0 * bend, -out_dir.1 * bend, k);
+                let base = dispersed_scaled(&frosted, frost_scale, bx, by, -out_dir.0 * bend, -out_dir.1 * bend, k);
                 // The bevel catches the light as a line added to the backdrop, by how much the edge
                 // faces it; across the curve a faint gradient, darker on the side facing it.
                 let facing = -(inward.0 * light.0 + inward.1 * light.1);
