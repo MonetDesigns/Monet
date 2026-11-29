@@ -1,0 +1,135 @@
+//! An external `.wgsl` material is a scene **item**: it draws where its node is, in the node's
+//! transform, at the node's place in the painter's order, over the frame as it stands.
+//!
+//! These tests build the scene by hand because the document front end does not emit materials yet.
+//! They are the contract the front end will have to meet: what a material sees under itself, what
+//! its `uv`/`px` mean, that a rotation turns the material with the node, and that a material this
+//! build cannot serve paints nothing rather than punching a hole.
+
+use figcraft_gpu::{render::Renderer, Clip, Item, MaterialNode, Scene, Viewport};
+
+/// The backdrop: a red field, so a material that reads `sceneTex` can be told apart from one that
+/// invents its own colour.
+fn backdrop() -> (figcraft_doc::Document, figcraft_doc::NodeId) {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::{Document, NodeKind};
+
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    if let Ok(n) = doc.get_mut(page) {
+        n.fills.clear();
+    }
+    let red = doc.create(page, NodeKind::Rectangle, "Red", 0.0, 0.0, 200.0, 100.0).expect("red");
+    if let Ok(n) = doc.get_mut(red) {
+        n.fills = vec![Paint::solid(Color::new(1.0, 0.0, 0.0, 1.0))];
+    }
+    (doc, page)
+}
+
+fn viewport() -> Viewport {
+    Viewport { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 100 }
+}
+
+fn at(pixels: &[u8], x: usize, y: usize, width: usize) -> [u8; 4] {
+    let i = (y * width + x) * 4;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+/// `uv.x` across the node: black on the left edge, red on the right edge. Alpha 1, so the output is
+/// premultiplied whatever the mix.
+const RAMP: &str = r#"
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv.x, 0.0, 0.0, 1.0);
+}
+"#;
+
+fn material_item(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str) -> u32 {
+    let program = scene.material("test/ramp.wgsl", source);
+    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program }));
+    program
+}
+
+#[test]
+fn a_material_draws_inside_its_node_and_leaves_the_frame_alone() {
+    let (doc, page) = backdrop();
+    let scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let mut scene = scene;
+    // 100×60 node at (50, 20): its quad is device x 50..150, y 20..80.
+    material_item(&mut scene, [1.0, 0.0, 0.0, 1.0, 50.0, 20.0], [100.0, 60.0], RAMP);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("material item");
+    let w = viewport().width as usize;
+
+    let left = at(frame.as_slice(), 55, 50, w);
+    let right = at(frame.as_slice(), 145, 50, w);
+    let above = at(frame.as_slice(), 100, 10, w);
+    let below = at(frame.as_slice(), 100, 90, w);
+    eprintln!("left {left:?} right {right:?} above {above:?} below {below:?}");
+
+    // The uv runs across the node, so the left end is dark and the right end is red.
+    assert!(left[0] < 40, "the node's left edge is not uv 0: {left:?}");
+    assert!(right[0] > 215, "the node's right edge is not uv 1: {right:?}");
+    // And the material paints nowhere else: the frame outside the node is still the backdrop, with
+    // no hole and nothing left over from the copy it reads.
+    for (name, px) in [("above", above), ("below", below)] {
+        assert_eq!(px, [255, 0, 0, 255], "the material bled {name} its node: {px:?}");
+    }
+}
+
+#[test]
+fn a_rotated_material_turns_with_its_node() {
+    let (doc, page) = backdrop();
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    // 90°: local (x, y) → (100 - y, 20 + x). The 80×40 node lands at device x 60..100, y 20..100 —
+    // taller than wide, which is the point: uv.x now runs down the screen, not across it.
+    material_item(&mut scene, [0.0, 1.0, -1.0, 0.0, 100.0, 20.0], [80.0, 40.0], RAMP);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("rotated material");
+    let w = viewport().width as usize;
+
+    let top = at(frame.as_slice(), 70, 25, w);
+    let bottom = at(frame.as_slice(), 70, 95, w);
+    let off_left = at(frame.as_slice(), 20, 70, w);
+    eprintln!("top {top:?} bottom {bottom:?} off-left {off_left:?}");
+    assert!(top[0] < 40, "uv 0 is not at the node's top after the turn: {top:?}");
+    assert!(bottom[0] > 215, "uv 1 is not at the node's bottom after the turn: {bottom:?}");
+    assert_eq!(off_left, [255, 0, 0, 255], "the rotated quad left its node's box: {off_left:?}");
+}
+
+/// A material that asks for bindings this build does not have (a texture, an extra uniform) is
+/// refused by name. The refusal must be visible in the frame — the node paints nothing — and it
+/// must not be a hole either: what was under the node stays exactly as it was.
+#[test]
+fn a_material_with_bindings_of_its_own_is_refused_not_guessed() {
+    let (doc, page) = backdrop();
+    let plain = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let mut with = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    const NEEDS_TEXTURE: &str = r#"
+@group(0) @binding(3) var theirTex: texture_2d<f32>;
+
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return textureSample(theirTex, sceneSamp, uv);
+}
+"#;
+    material_item(&mut with, [1.0, 0.0, 0.0, 1.0, 50.0, 20.0], [100.0, 60.0], NEEDS_TEXTURE);
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let expected = renderer.render(&plain).expect("backdrop");
+    let actual = renderer.render(&with).expect("a refused material is not a render failure");
+    assert_eq!(expected.as_slice(), actual.as_slice(), "a refused material changed the frame");
+}

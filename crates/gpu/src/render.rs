@@ -23,7 +23,7 @@ use figcraft_doc::{Document, NodeId};
 use figcraft_geom::Affine;
 
 use crate::doc_scene;
-use crate::scene::{BlurGradient, Clip, GlassNode, Item, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
+use crate::scene::{BlurGradient, Clip, GlassNode, Item, MaterialNode, MaterialProgram, MeshNode, Paint, Rgba, Scene, ShapeKind, ShapeNode, Unsupported, Viewport};
 
 /// Samples per pixel the target uses. Tessellated geometry gets its coverage from these.
 const SAMPLES: u32 = 4;
@@ -323,6 +323,8 @@ enum Cmd {
     Group(usize),
     /// A mask run `n` (index into the frame's mask plans): content sampled through mask coverage.
     Mask(usize),
+    /// External material `n` (index into the frame's material items).
+    Material(usize),
 }
 
 /// One shadow to draw: its silhouette (one instance), the blur radius in device pixels, the tint and
@@ -692,6 +694,7 @@ struct CommandList {
     groups: Vec<GroupPlan>,
     masks: Vec<MaskPlan>,
     glasses: Vec<GlassNode>,
+    materials: Vec<MaterialNode>,
 }
 
 impl CommandList {
@@ -702,6 +705,14 @@ impl CommandList {
         let mut batch = self.instances.len();
         for item in items {
             match item {
+                Item::Material(material) => {
+                    if self.instances.len() > batch {
+                        cmds.push(Cmd::Shapes { first: batch as u32, count: (self.instances.len() - batch) as u32 });
+                        batch = self.instances.len();
+                    }
+                    cmds.push(Cmd::Material(self.materials.len()));
+                    self.materials.push(material.clone());
+                }
                 Item::Shape(shape) => self.instances.push(GpuInstance::of(shape)),
                 Item::Mesh(mesh) => {
                     if self.instances.len() > batch {
@@ -1149,6 +1160,12 @@ pub struct Renderer {
     mask_layout: wgpu::BindGroupLayout,
     blend_layout: wgpu::BindGroupLayout,
     resample_layout: wgpu::BindGroupLayout,
+    /// Backdrop texture + sampler + the host block for an external material ([`Item::Material`]).
+    material_layout: wgpu::BindGroupLayout,
+    material_pipeline_layout: wgpu::PipelineLayout,
+    /// Compiled material programs by key hash; a document that binds the same file twice compiles
+    /// it once.
+    material_pipelines: std::collections::HashMap<u64, wgpu::RenderPipeline>,
     instances: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     mesh_verts: Option<(wgpu::Buffer, u64)>,
     mesh_indices: Option<(wgpu::Buffer, u64)>,
@@ -1693,6 +1710,41 @@ impl Renderer {
             bind_group_layouts: &[Some(&resample_layout)],
             immediate_size: 0,
         });
+        // External materials: the frame so far, a sampler, and the host block (the quad's four
+        // corners in device pixels + the frame size). Every material shares this one shape; what
+        // differs is only its fragment stage.
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let material_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("material"),
+            bind_group_layouts: &[Some(&material_layout)],
+            immediate_size: 0,
+        });
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mask"),
             entries: &[
@@ -2109,6 +2161,9 @@ impl Renderer {
             mask_layout,
             blend_layout,
             resample_layout,
+            material_layout,
+            material_pipeline_layout,
+            material_pipelines: std::collections::HashMap::new(),
             instances: None,
             mesh_verts: None,
             mesh_indices: None,
@@ -2669,6 +2724,149 @@ impl Renderer {
         }
     }
 
+    /// The WGSL a material file is compiled as: the host's half of the contract, then the file.
+    ///
+    /// The host owns the quad. The node's four corners arrive in device pixels with their uv, so a
+    /// rotated or scaled node's material follows the node exactly, and a material cannot disagree
+    /// with the shape it is attached to. `sceneTex` is the frame **under** the node: this item has
+    /// not been drawn yet, so the node is not in its own backdrop and nothing has to be cut out.
+    ///
+    /// A material supplies only its fragment stage:
+    /// `@fragment fn entry(uv: vec2<f32>, px: vec2<f32>) -> @location(0) vec4<f32>` — either
+    /// varying may be omitted, `uv` runs 0..1 over the node's box, `px` is the device pixel. Output
+    /// is **premultiplied** alpha, the frame's format.
+    const MATERIAL_PREAMBLE: &'static str = r#"// ---- host contract (Monet) ----
+struct HostBlock {
+    c0: vec4<f32>,      // top-left: xy = device px, zw = uv
+    c1: vec4<f32>,      // top-right
+    c2: vec4<f32>,      // bottom-right
+    c3: vec4<f32>,      // bottom-left
+    params: vec4<f32>,  // xy = node size in device px, zw = 1 / frame size
+};
+
+@group(0) @binding(0) var sceneTex: texture_2d<f32>;
+@group(0) @binding(1) var sceneSamp: sampler;
+@group(0) @binding(2) var<uniform> host: HostBlock;
+
+struct HostOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) px: vec2<f32>,
+};
+
+@vertex
+fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
+    var order = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
+    let corner = order[index];
+    var c: vec4<f32> = host.c0;
+    if (corner == 1u) {
+        c = host.c1;
+    } else if (corner == 2u) {
+        c = host.c2;
+    } else if (corner == 3u) {
+        c = host.c3;
+    }
+    var out: HostOut;
+    out.position = vec4<f32>(c.x * host.params.z * 2.0 - 1.0, 1.0 - c.y * host.params.w * 2.0, 0.0, 1.0);
+    out.uv = c.zw;
+    out.px = c.xy;
+    return out;
+}
+// ---- material ----
+"#;
+
+    /// Compile one material program, or say why it cannot run here.
+    ///
+    /// The interface is read from the source, not assumed: the fragment entry point comes from
+    /// [`crate::manifest::reflect`], and a material that declares bindings of its own is refused by
+    /// name instead of being given a guessed binding table. The refusal is explicit — the node does
+    /// not paint at all — because a half-drawn material is worse than a missing one.
+    fn material_pipeline(&mut self, program: &MaterialProgram) -> Result<wgpu::RenderPipeline, String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        program.key.hash(&mut hasher);
+        program.source.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(pipeline) = self.material_pipelines.get(&key) {
+            return Ok(pipeline.clone());
+        }
+
+        let composed = format!("{}{}", Self::MATERIAL_PREAMBLE, program.source);
+        let manifest = crate::manifest::reflect(&composed).map_err(|err| err.to_string())?;
+        if let Some(extra) = manifest.bindings.iter().find(|b| b.group != 0 || b.binding > 2) {
+            return Err(format!(
+                "declares its own binding `{}` (@group({}) @binding({})); this build only provides sceneTex, sceneSamp and host",
+                extra.name, extra.group, extra.binding
+            ));
+        }
+
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&program.key),
+            source: wgpu::ShaderSource::Wgsl(composed.into()),
+        });
+        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&program.key),
+            layout: Some(&self.material_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_host"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(&manifest.entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: blend(),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
+        self.material_pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    /// The host block and bind group for one material draw: the node's four corners in device
+    /// pixels (with their uv), the node's size and the frame's reciprocal size.
+    fn material_bind(&self, width: u32, height: u32, plan: &MaterialNode, backdrop: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let [a, b, c, d, tx, ty] = plan.mat;
+        let (sw, sh) = (plan.size[0], plan.size[1]);
+        let corner = |x: f32, y: f32| [a * x + c * y + tx, b * x + d * y + ty];
+        let (tl, tr) = (corner(0.0, 0.0), corner(sw, 0.0));
+        let (br, bl) = (corner(sw, sh), corner(0.0, sh));
+        let values: [f32; 20] = [
+            tl[0], tl[1], 0.0, 0.0, //
+            tr[0], tr[1], 1.0, 0.0, //
+            br[0], br[1], 1.0, 1.0, //
+            bl[0], bl[1], 0.0, 1.0, //
+            sw, sh, 1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32,
+        ];
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material host"),
+            size: values.len() as u64 * 4,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&values));
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(backdrop) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+            ],
+        });
+        (buffer, bind)
+    }
+
     /// The uniform and bind group for one glass pane over an already-blurred backdrop.
     fn glass_bind(&self, width: u32, height: u32, plan: &GlassNode, backdrop: &wgpu::TextureView, smooth: bool) -> (wgpu::Buffer, wgpu::BindGroup) {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2953,7 +3151,9 @@ impl Renderer {
                     }
                     pass.draw(0..6, first..first + count);
                 }
-                Cmd::Glass(_) => {}
+                // A material inside a group layer would read a layer that has no document behind
+                // it; the scene builder refuses that shape, and a hand-built scene gets nothing.
+                Cmd::Glass(_) | Cmd::Material(_) => {}
                 Cmd::Mesh { first, count } => {
                     let (Some((vb, _)), Some((ib, _))) = (self.mesh_verts.as_ref(), self.mesh_indices.as_ref()) else {
                         continue;
@@ -3242,6 +3442,7 @@ impl Renderer {
             groups,
             masks,
             glasses,
+            materials,
         } = list;
 
         prepare_shadow_plans(&mut shadow_plans, &mut shadow_instances, &mut cover_instances, scene.tile_window, scene.frame);
@@ -3497,6 +3698,22 @@ impl Renderer {
             bind.clone()
         };
         let mesh_paint_bind = &mesh_paint_bind;
+
+        // Compile this frame's material programs before the target view is borrowed. A program that
+        // cannot run here keeps its slot and says once why; its item then paints nothing, which is
+        // the explicit `Unsupported` the plan asks for — not a hole with something else behind it.
+        let mut material_pipelines: Vec<Option<wgpu::RenderPipeline>> = Vec::with_capacity(scene.materials.len());
+        for program in &scene.materials {
+            match self.material_pipeline(program) {
+                Ok(pipeline) => material_pipelines.push(Some(pipeline)),
+                Err(err) => {
+                    if std::env::var_os("FIGCRAFT_RENDER_LOG").is_some() {
+                        eprintln!("[material] {}: {err}", program.key);
+                    }
+                    material_pipelines.push(None);
+                }
+            }
+        }
 
         let unpadded = w * 4;
         let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -3774,6 +3991,7 @@ impl Renderer {
             let mut bound_mesh = false;
             let mut backdrops: Vec<BackdropResources> = Vec::new();
             let mut glass_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
+            let mut material_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
             for cmd in &cmds {
                 if let Cmd::Glass(index) = *cmd {
                     let plan = glasses.get(index).cloned();
@@ -3804,6 +4022,44 @@ impl Renderer {
                     pass.set_bind_group(0, &glass_draw, &[]);
                     pass.draw(0..3, 0..1);
                     glass_binds.push((res, glass_uniform, glass_draw));
+                    bound_shapes = false;
+                    bound_mesh = false;
+                    continue;
+                }
+                if let Cmd::Material(index) = *cmd {
+                    let Some(plan) = materials.get(index) else {
+                        continue;
+                    };
+                    let Some(pipeline) = material_pipelines.get(plan.program as usize).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    // The frame so far is the backdrop: this item is not in it, because it is being
+                    // drawn right now. That is what makes the whole "cut a hole and composite it
+                    // back" step unnecessary — the backdrop a material reads is the one it should
+                    // read, and text or a shadow under this node was never removed.
+                    let Some(res) = self.backdrop_resources(w, h, 0.0, &target.view) else {
+                        continue;
+                    };
+                    drop(pass);
+                    self.encode_backdrop_chain(&mut encoder, &res, "material backdrop");
+                    let (uniform, draw) = self.material_bind(w, h, plan, &res.pong_view);
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("frame (material)"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.msaa_view,
+                            depth_slice: None,
+                            resolve_target: Some(&target.view),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &draw, &[]);
+                    pass.draw(0..6, 0..1);
+                    material_binds.push((res, uniform, draw));
                     bound_shapes = false;
                     bound_mesh = false;
                     continue;
@@ -3854,7 +4110,8 @@ impl Renderer {
                         }
                         pass.draw(0..6, first..first + count);
                     }
-                    Cmd::Glass(_) => {}
+                    // Handled above, because it splits the pass.
+                    Cmd::Glass(_) | Cmd::Material(_) => {}
                     Cmd::Mesh { first, count } => {
                         let (Some(vb), Some(ib)) = (mesh_verts.as_ref(), mesh_indices.as_ref()) else {
                             continue;

@@ -483,8 +483,35 @@ pub struct GroupNode {
     pub bounds: [f32; 4],
 }
 
+/// One external `.wgsl` material, drawn **where the node is**.
+///
+/// The frame drawn so far is the shader's backdrop and the shader's own pixels land in the node's
+/// quad — in the node's transform, at the node's place in the painter's order. Nothing is punched
+/// out of the frame and nothing is re-composited afterwards: when this item runs, the frame already
+/// holds exactly what lies under the node and not the node itself, which is the backdrop a material
+/// wants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialNode {
+    /// Node-local device pixels → the frame (rotation included).
+    pub mat: [f32; 6],
+    /// The node's own size in device pixels; the quad's local corner is `(0, 0)`.
+    pub size: [f32; 2],
+    pub clip: Clip,
+    /// Index into [`Scene::materials`].
+    pub program: u32,
+}
+
+/// One material program a scene draws. `source` is the material's own WGSL; the host adds the
+/// preamble that hands it `uv`, the backdrop and its parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialProgram {
+    /// Stable identity, so the renderer compiles each file once (the path, today).
+    pub key: String,
+    pub source: String,
+}
+
 /// One thing to draw, in painter's order: an SDF shape, a tessellated path, a shadow, a layer blur,
-/// a background blur, a mono grain layer or a texture layer.
+/// a background blur, a mono grain layer, a texture layer or an external material.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Shape(ShapeNode),
@@ -498,6 +525,7 @@ pub enum Item {
     Texture(TextureNode),
     Group(GroupNode),
     Mask(MaskNode),
+    Material(MaterialNode),
 }
 
 impl Item {
@@ -526,6 +554,7 @@ impl Item {
                 if group.bounds[2] <= 0.0 || group.bounds[3] <= 0.0 { None } else { Some(group.bounds) }
             }
             Item::Mask(mask) => union_optional(items_bounds(&mask.content), items_bounds(&mask.mask)),
+            Item::Material(material) => clipped(mapped_box(material.mat, material.size), material.clip),
         }
     }
 }
@@ -616,6 +645,13 @@ fn shifted(item: &Item, dx: f32, dy: f32) -> Item {
             m.content = m.content.iter().map(|i| shifted(i, dx, dy)).collect();
             m.mask = m.mask.iter().map(|i| shifted(i, dx, dy)).collect();
             Item::Mask(m)
+        }
+        Item::Material(m) => {
+            let mut m = m.clone();
+            m.mat[4] -= dx;
+            m.mat[5] -= dy;
+            m.clip = clip(m.clip);
+            Item::Material(m)
         }
     }
 }
@@ -893,6 +929,8 @@ pub struct Scene {
     pub tile_window: [i32; 2],
     /// The size of the frame this scene is a window into; `(width, height)` for a whole frame.
     pub frame: [u32; 2],
+    /// The external material programs this scene draws; [`Item::Material::program`] indexes it.
+    pub materials: Vec<MaterialProgram>,
     unsupported: Vec<Unsupported>,
 }
 
@@ -909,6 +947,7 @@ impl Scene {
             tile_bleed: 0,
             tile_window: [0, 0],
             frame: [width, height],
+            materials: Vec::new(),
             unsupported: Vec::new(),
         }
     }
@@ -925,8 +964,20 @@ impl Scene {
             tile_bleed: 0,
             tile_window: [0, 0],
             frame: [width, height],
+            materials: Vec::new(),
             unsupported: Vec::new(),
         }
+    }
+
+    /// Intern a material program, returning the index a [`Item::Material`] carries. One compiled
+    /// pipeline per key, so a document that binds the same file twice pays for it once.
+    pub fn material(&mut self, key: impl Into<String>, source: impl Into<String>) -> u32 {
+        let key = key.into();
+        if let Some(i) = self.materials.iter().position(|p| p.key == key) {
+            return i as u32;
+        }
+        self.materials.push(MaterialProgram { key, source: source.into() });
+        (self.materials.len() - 1) as u32
     }
 
     /// Rebuild the explicit Z tree from `items`. The order is the document/layer-list order; no
@@ -959,6 +1010,7 @@ impl Scene {
             tile_bleed: self.tile_bleed,
             tile_window: [self.tile_window[0] + x as i32, self.tile_window[1] + y as i32],
             frame: self.frame,
+            materials: self.materials.clone(),
             unsupported: self.unsupported.clone(),
         };
         for (item, node) in self.items.iter().zip(&self.item_nodes) {
