@@ -11,6 +11,7 @@
 //! renderer refuses the whole frame (the caller draws it on the CPU instead).
 
 use figcraft_color::{BlendMode, Color};
+use figcraft_doc::NodeId;
 use figcraft_geom::Affine;
 
 /// Most stops one gradient may carry in this milestone. The renderer packs them into the instance;
@@ -404,6 +405,10 @@ pub struct LayerInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintNode {
     pub z: ZKey,
+    /// The document node that produced this draw/layer, when the front end recorded it. Hand-built
+    /// test scenes may leave it `None`; `doc_scene` fills it so a pass can be traced back to the
+    /// left-panel layer that owns it.
+    pub source: Option<NodeId>,
     pub layer: Option<LayerId>,
     pub kind: PaintKind,
 }
@@ -453,12 +458,13 @@ impl PaintTreeBuilder {
         id
     }
 
-    fn build(&mut self, items: &[Item], depth: u16, parent: Option<LayerId>) -> Vec<PaintNode> {
+    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16, parent: Option<LayerId>) -> Vec<PaintNode> {
         items
             .iter()
             .enumerate()
             .map(|(child, item)| {
                 let z = self.next_key(depth, child);
+                let source = sources.get(child).copied().flatten();
                 let child_depth = depth.saturating_add(1);
                 match item {
                     Item::Group(group) => {
@@ -471,9 +477,10 @@ impl PaintTreeBuilder {
                             opacity: group.opacity,
                             blend: group.blend,
                         });
-                        let children = self.build(&group.items, child_depth, Some(id));
+                        let children = self.build(&group.items, &[], child_depth, Some(id));
                         PaintNode {
                             z,
+                            source,
                             layer: Some(id),
                             kind: PaintKind::Layer(LayerPlan {
                                 info: id,
@@ -493,15 +500,16 @@ impl PaintTreeBuilder {
                             opacity: 1.0,
                             blend: BlendMode::Normal,
                         });
-                        let content = self.build(&mask.content, child_depth, Some(id));
-                        let mask_items = self.build(&mask.mask, child_depth, Some(id));
+                        let content = self.build(&mask.content, &[], child_depth, Some(id));
+                        let mask_items = self.build(&mask.mask, &[], child_depth, Some(id));
                         PaintNode {
                             z,
+                            source,
                             layer: Some(id),
                             kind: PaintKind::Mask(MaskPlan { info: id, kind: mask.kind, content, mask: mask_items }),
                         }
                     }
-                    draw => PaintNode { z, layer: parent, kind: PaintKind::Draw(draw.clone()) },
+                    draw => PaintNode { z, source, layer: parent, kind: PaintKind::Draw(draw.clone()) },
                 }
             })
             .collect()
@@ -578,6 +586,11 @@ pub struct Scene {
     /// The old painter's-order list. Z0 keeps it as the authoritative adapter; the renderer still
     /// consumes it until the tile executor switches to `root`.
     pub items: Vec<Item>,
+    /// One entry per `items` element: the document node that emitted it. The front end fills this
+    /// while walking; hand-built scenes may leave entries `None`.
+    pub(crate) item_nodes: Vec<Option<NodeId>>,
+    /// The node the front end is currently emitting. `push_*` copies it into `item_nodes`.
+    pub(crate) current_node: Option<NodeId>,
     /// The document Z order, carried explicitly: pre-order keys and isolated layer boundaries.
     /// `rebuild_paint_tree` fills this from `items`; tile/batch code must preserve it.
     pub root: Vec<PaintNode>,
@@ -593,6 +606,8 @@ impl Scene {
             height,
             clear: Rgba::TRANSPARENT,
             items: Vec::new(),
+            item_nodes: Vec::new(),
+            current_node: None,
             root: Vec::new(),
             layers: Vec::new(),
             unsupported: Vec::new(),
@@ -605,6 +620,8 @@ impl Scene {
             height,
             clear,
             items: Vec::new(),
+            item_nodes: Vec::new(),
+            current_node: None,
             root: Vec::new(),
             layers: Vec::new(),
             unsupported: Vec::new(),
@@ -615,7 +632,7 @@ impl Scene {
     /// sorting happens here.
     pub fn rebuild_paint_tree(&mut self) {
         let mut builder = PaintTreeBuilder::default();
-        self.root = builder.build(&self.items, 0, None);
+        self.root = builder.build(&self.items, &self.item_nodes, 0, None);
         self.layers = builder.layers;
     }
 
@@ -767,16 +784,20 @@ impl Scene {
         }
 
         let old = std::mem::take(&mut self.items);
+        let old_nodes = std::mem::take(&mut self.item_nodes);
         let mut out = Vec::with_capacity(old.len());
+        let mut out_nodes: Vec<Option<NodeId>> = Vec::with_capacity(old_nodes.len());
         let mut i = 0;
         while i < old.len() {
             let Item::Shape(seed) = &old[i] else {
                 out.push(old[i].clone());
+                out_nodes.push(old_nodes.get(i).copied().flatten());
                 i += 1;
                 continue;
             };
             let Some((seed_rect, seed_color)) = plain(seed) else {
                 out.push(old[i].clone());
+                out_nodes.push(old_nodes.get(i).copied().flatten());
                 i += 1;
                 continue;
             };
@@ -796,16 +817,19 @@ impl Scene {
             }
             if rects.len() == 1 {
                 out.push(old[i].clone());
+                out_nodes.push(old_nodes.get(i).copied().flatten());
             } else {
                 let Some(union) = Union::new(&rects) else {
                     // Too many cells for one union: keep the individual rectangles, seams and all.
                     out.extend(old[i..j].iter().cloned());
+                    out_nodes.extend_from_slice(&old_nodes[i..j]);
                     i = j;
                     continue;
                 };
                 let (x, y) = (union.xs[0], union.ys[0]);
                 let w = union.xs[union.xs.len() - 1] - x;
                 let h = union.ys[union.ys.len() - 1] - y;
+                let source = old_nodes.get(i).copied().flatten();
                 if union.is_rectangle() {
                     out.push(Item::Shape(ShapeNode {
                         mat: [1.0, 0.0, 0.0, 1.0, x, y],
@@ -818,28 +842,35 @@ impl Scene {
                 } else {
                     out.push(Item::Mesh(mesh(&union.quads(), seed_color, seed.opacity, seed.clip)));
                 }
+                out_nodes.push(source);
             }
             i = j;
         }
         self.items = out;
+        self.item_nodes = out_nodes;
         self.rebuild_paint_tree();
     }
 
+    fn push_item(&mut self, item: Item) {
+        self.items.push(item);
+        self.item_nodes.push(self.current_node);
+    }
+
     pub fn push(&mut self, node: ShapeNode) {
-        self.items.push(Item::Shape(node));
+        self.push_item(Item::Shape(node));
     }
 
     pub fn push_mesh(&mut self, mesh: MeshNode) {
-        self.items.push(Item::Mesh(mesh));
+        self.push_item(Item::Mesh(mesh));
     }
 
     pub fn push_shadow(&mut self, shadow: ShadowNode) {
-        self.items.push(Item::Shadow(shadow));
+        self.push_item(Item::Shadow(shadow));
     }
 
     /// A blurred layer in the box's place.
     pub fn push_blur(&mut self, blur: LayerBlurNode) {
-        self.items.push(Item::Blur(blur));
+        self.push_item(Item::Blur(blur));
     }
 
     /// A progressive blurred layer in the box's place.
@@ -848,31 +879,31 @@ impl Scene {
             self.unsupported("progressive-levels", format!("{} blur levels (the renderer holds 1..=8)", blur.levels.len()));
             return;
         }
-        self.items.push(Item::ProgressiveBlur(blur));
+        self.push_item(Item::ProgressiveBlur(blur));
     }
 
     /// A blurred backdrop under the box, painted before the node's own content.
     pub fn push_backdrop(&mut self, backdrop: BackdropNode) {
-        self.items.push(Item::Backdrop(backdrop));
+        self.push_item(Item::Backdrop(backdrop));
     }
 
     /// A mono grain layer over the node's fill.
     pub fn push_noise(&mut self, noise: NoiseNode) {
-        self.items.push(Item::Noise(noise));
+        self.push_item(Item::Noise(noise));
     }
 
     /// A rough-edge texture over the node's fill.
     pub fn push_texture(&mut self, texture: TextureNode) {
-        self.items.push(Item::Texture(texture));
+        self.push_item(Item::Texture(texture));
     }
 
     /// A group's children, composited once at `opacity`.
     pub fn push_group(&mut self, group: GroupNode) {
-        self.items.push(Item::Group(group));
+        self.push_item(Item::Group(group));
     }
 
     pub fn push_mask(&mut self, mask: MaskNode) {
-        self.items.push(Item::Mask(mask));
+        self.push_item(Item::Mask(mask));
     }
 
     /// Carry the reasons a nested group cannot draw into this frame's list.
@@ -1135,6 +1166,19 @@ mod tests {
         assert_eq!(group_node.info, s.layers[0].id);
         let PaintKind::Mask(mask_node) = &group_node.children[1].kind else { panic!("the group's second child is the mask") };
         assert_eq!(mask_node.info, s.layers[1].id);
+    }
+
+    #[test]
+    fn merging_keeps_the_first_rectangle_s_document_id() {
+        let green = Paint::Solid(Rgba::new(0.2, 0.6, 0.4, 1.0));
+        let mut s = Scene::new(100, 100);
+        s.current_node = Some(NodeId(7));
+        s.push(plain(0.0, 0.0, 10.0, 10.0, green.clone()));
+        s.current_node = Some(NodeId(8));
+        s.push(plain(10.0, 0.0, 10.0, 10.0, green));
+        s.merge_adjacent_plain_rectangles();
+        assert_eq!(s.root.len(), 1, "the two abutting rectangles are one union");
+        assert_eq!(s.root[0].source, Some(NodeId(7)), "the merge keeps the run's first owner");
     }
 
     #[test]

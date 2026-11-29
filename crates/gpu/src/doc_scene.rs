@@ -418,6 +418,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     if !n.visible {
         return;
     }
+    scene.current_node = Some(id);
     if n.is_mask && !allow_mask {
         scene.unsupported("mask", format!("`{}` is a mask", n.name));
         return;
@@ -1343,6 +1344,15 @@ mod tests {
         assert!(matches!(n.paint, Paint::Solid(c) if c.a == 1.0));
         // Local (10, 20) lands on device pixel (10, 20).
         assert!((n.mat[4] - 10.0).abs() < 0.01 && (n.mat[5] - 20.0).abs() < 0.01, "{:?}", n.mat);
+    }
+
+    #[test]
+    fn a_drawn_node_keeps_its_document_id_in_the_paint_tree() {
+        let (doc, page, rect) = doc_with_rect();
+        let scene = build(&doc, page, &view());
+        assert!(scene.is_supported());
+        let first = scene.root.first().expect("one paint node");
+        assert_eq!(first.source, Some(rect), "the Z tree must carry the document identity");
     }
 
     #[test]
