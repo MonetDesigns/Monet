@@ -3536,7 +3536,13 @@ impl Renderer {
                             pass.set_bind_group(0, &self.bind_globals, &[]);
                             pass.set_bind_group(1, &res.draw_bind, &[]);
                         }
-                        pass.set_viewport(plan.bounds[0], plan.bounds[1], plan.bounds[2].max(1.0), plan.bounds[3].max(1.0), 0.0, 1.0);
+                        // The target is `ceil(bounds / scale)` texels, so what it covers once
+                        // upsampled is `target * scale` device pixels — not `bounds`, which can be
+                        // up to a pixel wider or narrower. Using `bounds` here shifted the whole
+                        // shadow by that fraction every time the zoom crossed a texel boundary.
+                        let vw = (plan.target[0] as f32 * plan.scale).max(1.0);
+                        let vh = (plan.target[1] as f32 * plan.scale).max(1.0);
+                        pass.set_viewport(plan.bounds[0], plan.bounds[1], vw, vh, 0.0, 1.0);
                         pass.draw(0..3, 0..1);
                         pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
                         bound_shapes = false;
