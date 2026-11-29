@@ -526,8 +526,15 @@ fn assert_within(a: &Pixmap, b: &Pixmap, rows_down: u32, tol: u8, what: &str) {
     assert_eq!(a.width(), b.width(), "{what}: widths");
     let row = a.width() as usize * 4;
     let below = b.data().get(rows_down as usize * row..).unwrap();
-    let worst = a.data().iter().zip(below).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
-    assert!(worst <= tol, "{what}: differs by {worst} levels");
+    let (mut worst, mut at) = (0u8, 0usize);
+    for (i, (x, y)) in a.data().iter().zip(below).enumerate() {
+        let d = x.abs_diff(*y);
+        if d > worst {
+            worst = d;
+            at = i;
+        }
+    }
+    assert!(worst <= tol, "{what}: differs by {worst} levels at row {} ({} rows into the cut), column {}", rows_down as usize + at / row, at / row, (at % row) / 4);
 }
 
 #[test]

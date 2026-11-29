@@ -453,7 +453,10 @@ fn band_spans(doc: &Document, page: NodeId, view: &View, opts: &Options, band_h:
 /// scale). Both have to fit inside the overlap, or the band's own edge becomes the pane's edge.
 pub(crate) fn band_overlap(doc: &Document, view: &View, band_h: u32, shade_reach: f64) -> Option<u32> {
     let blur = backdrop_reach(max_backdrop_blur(doc), view.scale);
-    let reach = if shade_reach.is_finite() { blur.max(shade_reach.max(0.0)) } else { f64::INFINITY };
+    // A layer blur spreads the layer's own pixels, so the band has to hold the layer's whole context:
+    // without this the row at a band edge sees a cut where the layer carries on (3 levels at most).
+    let layer = doc.nodes().map(|n| n.layer_effects_reach()).fold(0.0, f64::max) * view.scale;
+    let reach = if shade_reach.is_finite() { blur.max(shade_reach.max(0.0)).max(layer) } else { f64::INFINITY };
     let reach = reach.ceil();
     (reach.is_finite() && reach <= f64::from(band_h)).then_some(reach as u32)
 }
