@@ -467,7 +467,10 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
         scene.unsupported("variable-fill", format!("`{}` has a fill bound to a variable", n.name));
     }
     match &n.kind {
-        NodeKind::Icon { .. } | NodeKind::Slice => scene.unsupported("icon", format!("`{}` is an icon or slice", n.name)),
+        NodeKind::Icon { .. } => scene.unsupported("icon", format!("`{}` is an icon", n.name)),
+        // A slice is an export region marker: it has no fills, no children and paints nothing, so
+        // drawing it as "missing" was wrong — there is nothing to draw. See `Export/Colour ramps`.
+        NodeKind::Slice => {}
         _ => {}
     }
 
