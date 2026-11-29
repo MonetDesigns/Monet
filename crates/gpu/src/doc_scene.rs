@@ -65,6 +65,11 @@ impl Materials {
         self.entries.is_empty()
     }
 
+    /// Whether `node` is one of the nodes this build was told to draw as an item.
+    pub fn has(&self, node: NodeId) -> bool {
+        self.entries.iter().any(|(id, _, _)| *id == node)
+    }
+
     fn get(&self, node: NodeId) -> Option<(&str, &str)> {
         self.entries.iter().find(|(id, _, _)| *id == node).map(|(_, key, source)| (key.as_str(), source.as_str()))
     }
@@ -620,12 +625,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
             Some(why) => scene.unsupported("material", format!("`{}` {why}", n.name)),
             None => {
                 let program = scene.material(key.to_string(), source.to_string());
-                scene.items.push(crate::Item::Material(crate::scene::MaterialNode {
-                    mat: crate::scene::matrix(m),
-                    size: [w as f32, h as f32],
-                    clip: inner,
-                    program,
-                }));
+                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(m), size: [w as f32, h as f32], clip: inner, program });
             }
         }
     }

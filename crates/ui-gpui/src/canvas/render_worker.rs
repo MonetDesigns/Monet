@@ -951,13 +951,27 @@ fn try_apply_wgsl_materials(mats: &mut Materials, doc: &Document, page: NodeId, 
     let time = material_time();
     let expected = (w as usize) * (h as usize) * 4;
 
+    // A material the scene draws itself is already in the frame. Compositing it again would paint
+    // it twice (and, on the legacy channel, punch a hole under it first). `served` is recomputed
+    // here rather than carried on `Done`: it is a property of the document, and the same predicate
+    // is what `run_gpu` handed the scene.
+    let served = served_materials(doc, page);
+    let served_ids: Vec<NodeId> = material_ids(doc, page).into_iter().filter(|id| served.has(*id)).collect();
+    if !served_ids.is_empty() && served.len() == material_ids(doc, page).len() {
+        // Every material on this page is the scene's job; there is nothing left to composite.
+        return true;
+    }
+
     // The legacy multi-pass shaders keep their old single-layer path. The universal one composites
     // the whole stack in z order (see below).
     if frame_uses_legacy_pipeline(doc, page) {
-        let passes = crate::wgsl_composite::passes_for(doc, page, &done.view, time);
+        let passes: Vec<_> = crate::wgsl_composite::passes_for(doc, page, &done.view, time)
+            .into_iter()
+            .filter(|p| !served_ids.contains(&p.node))
+            .collect();
         let front = material_foreground(doc, page, &done.view, w, h);
         if passes.is_empty() && front.is_none() {
-            return material_ids(doc, page).is_empty();
+            return material_ids(doc, page).iter().all(|id| served_ids.contains(id));
         }
         let Some(bgra) = done.image.as_bytes(0) else { return false };
         let mut rgba = bgra.to_vec();
@@ -985,8 +999,11 @@ fn try_apply_wgsl_materials(mats: &mut Materials, doc: &Document, page: NodeId, 
     }
 
     let passes = crate::wgsl_runner::passes_for(doc, page, &done.view, time);
+    let passes: Vec<_> = passes.into_iter().filter(|p| !served_ids.contains(&p.node)).collect();
     if passes.is_empty() {
-        return material_ids(doc, page).is_empty();
+        // Nothing left for the old channel. `true` means "the frame is whole", which is only honest
+        // if every bound node is either served by the scene or was never a composite pass at all.
+        return material_ids(doc, page).iter().all(|id| served_ids.contains(id));
     }
     // 同一张底图 + 同一组 passes：上一帧的合成图就是这一帧的图（拖动、hover 之类的帧间静止）。
     let key = composite_key(doc, &passes, &done.view, w, h);
@@ -1533,7 +1550,7 @@ pub fn preview_with(job: &Job, retained: &mut Retained) -> Option<Done> {
     // 带外置材质的页面：GPU 底图里没有「材质项」，这个节点会被画成自己的填充，粗预览再经
     // 离屏合成就折射自己。这类页面继续走 CPU 粗栅格 —— 慢，但和精修是同一张图。
     #[cfg(feature = "gpu")]
-    if !page_has_material(job) {
+    if !page_has_unserved_material(job) {
         if let Some(mut d) = run_gpu(job, &view) {
             d.coarse = true;
             return Some(d);
@@ -1911,13 +1928,50 @@ impl Worker {
     }
 }
 
-/// Whether any node on this page is bound to an external `.wgsl` material.
+/// Material sources, keyed by path and validated by mtime: a canvas frame reads each bound shader
+/// once, not once per node per frame.
 #[cfg(feature = "gpu")]
-fn page_has_material(job: &Job) -> bool {
-    job.doc
-        .subtree(job.page)
-        .into_iter()
-        .any(|id| job.doc.node(id).is_some_and(|n| n.plugin_data.contains_key(crate::wgsl_material::BINDING_KEY)))
+fn material_source(path: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<(std::time::SystemTime, String)>>>> = OnceLock::new();
+    let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(stamp), Some(Some((seen, text)))) = (stamp, cache.get(path)) {
+        if *seen == stamp {
+            return Some(text.clone());
+        }
+    }
+    let text = std::fs::read_to_string(path).ok();
+    cache.insert(path.to_string(), text.clone().zip(stamp).map(|(t, s)| (s, t)));
+    text.filter(|_| stamp.is_some())
+}
+
+/// The materials on this page that the GPU scene can draw **as items**.
+///
+/// Today that means: the file reads, and it declares no bindings of its own — the host supplies
+/// `sceneTex`, `sceneSamp` and `host` at group 0 and nothing else. A material that wants its own
+/// uniform or texture still goes through the old whole-page channel; it is not guessed at here.
+#[cfg(feature = "gpu")]
+fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Materials {
+    let mut out = figcraft_gpu::doc_scene::Materials::new();
+    for id in material_ids(doc, page) {
+        let Some(binding) = crate::wgsl_material::read_binding(doc, id) else { continue };
+        let Some(source) = material_source(&binding.path) else { continue };
+        if source.contains("@group(") {
+            continue;
+        }
+        out.add(id, binding.path, source);
+    }
+    out
+}
+
+/// Whether any node on this page is bound to an external `.wgsl` material that the scene cannot
+/// draw itself — the ones the old whole-page channel still has to composite.
+#[cfg(feature = "gpu")]
+fn page_has_unserved_material(job: &Job) -> bool {
+    let served = served_materials(&job.doc, job.page).len();
+    material_ids(&job.doc, job.page).len() > served
 }
 
 /// 用 GPU 画这一帧；这一帧 GPU 画不忠实（文字 / 描边 / 效果 / 混合 / 蒙版 / 图片填充…）、
@@ -1934,7 +1988,8 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     // 偏好（`prefs.render_backend`，默认 auto）与场景支持度都在 `render_if_gpu` 里判：
     // 不支持就返回 `None`，这里整帧让回 CPU，不做「一半 GPU 一半 CPU」。
     let viewport = figcraft_gpu::Viewport::from_view(view);
-    let scene = figcraft_gpu::doc_scene::build(&job.doc, job.page, &viewport);
+    let materials = served_materials(&job.doc, job.page);
+    let scene = figcraft_gpu::doc_scene::build_with(&job.doc, job.page, &viewport, &materials);
     // 回读的正是**预乘** RGBA（和 tiny-skia 的 Pixmap 同一种排布）。
     let mut data = figcraft_gpu::render::render_if_gpu(&scene)?;
     if data.len() != (view.width as usize) * (view.height as usize) * 4 {
@@ -2120,6 +2175,41 @@ mod material_foreground_tests {
         // 墨迹框之外（画布左上）必须仍全透明——region 化不能污染框外，也不能整页重画。
         assert_eq!(at(10, 10), [0, 0, 0, 0], "框外保持透明，证明只画了材质墨迹框: {:?}", at(10, 10));
         assert_eq!(at(190, 190), [0, 0, 0, 0], "右下框外同样透明: {:?}", at(190, 190));
+    }
+
+    #[test]
+    fn only_a_binding_free_material_is_served_by_the_scene() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("monet-served-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let plain = dir.join("plain.wgsl");
+        std::fs::File::create(&plain)
+            .and_then(|mut f| f.write_all(b"@fragment\nfn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(uv, 0.0, 1.0); }\n"))
+            .expect("plain material");
+        let exotic = dir.join("exotic.wgsl");
+        std::fs::File::create(&exotic)
+            .and_then(|mut f| f.write_all(b"@group(0) @binding(8) var<uniform> u: vec4<f32>;\n@fragment\nfn fs() -> @location(0) vec4<f32> { return u; }\n"))
+            .expect("exotic material");
+
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let bound = |doc: &mut Document, path: &std::path::Path, x: f64| {
+            let id = doc.create(page, NodeKind::Rectangle, "Bound", x, 0.0, 40.0, 40.0).expect("a node");
+            let binding = crate::wgsl_material::WgslMaterialBinding::new(path.display().to_string());
+            doc.get_mut(id).expect("the node").plugin_data.insert(crate::wgsl_material::BINDING_KEY.into(), binding.to_json());
+            id
+        };
+        let simple = bound(&mut doc, &plain, 0.0);
+        let served = served_materials(&doc, page);
+        assert_eq!(served.len(), 1, "a shader with no bindings of its own is servable");
+        assert!(served.has(simple));
+
+        let fussy = bound(&mut doc, &exotic, 50.0);
+        let served = served_materials(&doc, page);
+        assert_eq!(served.len(), 1, "a shader asking for its own uniform is not servable yet");
+        assert!(!served.has(fussy));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

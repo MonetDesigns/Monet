@@ -151,6 +151,62 @@ fn a_bound_node_becomes_one_material_item_at_its_place() {
     assert!(why.contains("material"), "unexpected refusal: {why}");
 }
 
+/// The first material written for the item contract, run as shipped: it sees the node's own fill
+/// through `sceneTex`, grains it, and touches nothing outside the node.
+#[test]
+fn the_shipped_item_material_runs_from_the_real_file() {
+    use figcraft_gpu::doc_scene;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = std::fs::read_to_string(root.join("assets/wgsl/item_grain.wgsl")).expect("item_grain.wgsl");
+    assert!(!source.contains("@group("), "an item material must not declare bindings of its own");
+
+    let (mut doc, page) = backdrop();
+    let id = {
+        use figcraft_color::{Color, Paint};
+        use figcraft_doc::NodeKind;
+        let id = doc.create(page, NodeKind::Rectangle, "Grain", 50.0, 20.0, 100.0, 60.0).expect("node");
+        if let Ok(n) = doc.get_mut(id) {
+            n.fills = vec![Paint::solid(Color::new(0.5, 0.5, 0.5, 1.0))];
+        }
+        id
+    };
+    let mut materials = doc_scene::Materials::new();
+    materials.add(id, "assets/wgsl/item_grain.wgsl", source);
+    let scene = doc_scene::build_with(&doc, page, &viewport(), &materials);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+    assert_eq!(scene.material_nodes(), vec![id]);
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let without = {
+        let plain = doc_scene::build(&doc, page, &viewport());
+        renderer.render(&plain).expect("no material")
+    };
+    let frame = renderer.render(&scene).expect("grain");
+    let w = viewport().width as usize;
+
+    // Inside the node the flat grey is grained and darkened at the corners.
+    let mut changed = 0;
+    for y in 22..78 {
+        for x in 52..148 {
+            if at(frame.as_slice(), x, y, w) != at(without.as_slice(), x, y, w) {
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed > 5_000, "the material barely touched its node: {changed} px");
+    let corner = at(frame.as_slice(), 53, 23, w);
+    let middle = at(frame.as_slice(), 100, 50, w);
+    assert!(corner[0] < middle[0], "the vignette does not darken the corner: {corner:?} vs {middle:?}");
+    // And outside the node the frame is untouched, byte for byte.
+    for (x, y) in [(10usize, 10usize), (100, 90), (170, 50), (100, 5)] {
+        assert_eq!(at(frame.as_slice(), x, y, w), at(without.as_slice(), x, y, w), "the material leaked at {x},{y}");
+    }
+}
+
 #[test]
 fn a_material_with_bindings_of_its_own_is_refused_not_guessed() {
     let (doc, page) = backdrop();

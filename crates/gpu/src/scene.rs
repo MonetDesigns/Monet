@@ -1303,6 +1303,22 @@ impl Scene {
         self.push_item(Item::Mask(mask));
     }
 
+    /// An external material over the current node's box. The item remembers the node it belongs
+    /// to, so a front end can tell exactly which nodes this frame already painted a material for.
+    pub fn push_material(&mut self, material: MaterialNode) {
+        self.push_item(Item::Material(material));
+    }
+
+    /// The nodes this frame drew a material item for, in paint order.
+    pub fn material_nodes(&self) -> Vec<NodeId> {
+        self.items
+            .iter()
+            .zip(&self.item_nodes)
+            .filter(|(item, _)| matches!(item, Item::Material(_)))
+            .filter_map(|(_, node)| *node)
+            .collect()
+    }
+
     /// Carry the reasons a nested group cannot draw into this frame's list.
     pub fn absorb_unsupported(&mut self, other: &[Unsupported]) {
         self.unsupported.extend_from_slice(other);
