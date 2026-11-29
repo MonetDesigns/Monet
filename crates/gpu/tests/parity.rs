@@ -695,6 +695,34 @@ fn a_single_child_group_opacity_matches_the_cpu() {
 }
 
 #[test]
+fn a_translucent_leaf_with_fill_and_stroke_matches_the_cpu() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let card = doc.create(page, NodeKind::Rectangle, "Card", 50.0, 50.0, 100.0, 100.0).expect("card");
+    if let Ok(n) = doc.get_mut(card) {
+        n.corners.radii = [18.0; 4];
+        n.fills = vec![Paint::solid(Color::new(0.9, 0.35, 0.15, 1.0))];
+        n.strokes = vec![Paint::solid(Color::new(0.1, 0.45, 0.85, 1.0))];
+        n.stroke.weight = 12.0;
+        n.opacity = 0.55;
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "a multi-paint leaf must use one bounded group: {:?}", scene.unsupported_features());
+    assert_eq!(scene.group_count(), 1);
+
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let tol = Tolerance { per_channel: 3, max_bad_ratio: 0.03 };
+    let report = compare(&cpu, &gpu, tol).expect("comparable");
+    assert!(report.passes(tol), "{}", report.summary());
+}
+
+#[test]
 fn an_overlapping_multi_child_group_opacity_matches_the_cpu() {
     let mut doc = Document::default();
     let page = doc.pages[0];

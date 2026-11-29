@@ -470,12 +470,18 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     }
     // A mask node is only drawn in the mask layer; its run is assembled by `walk_list`.
     // A layer blur already folds the node alpha into its tint (the CPU blurs the one-fill layer,
-    // then composites it), so it does not need the plain-leaf rule.
-    if !container && n.opacity < 0.999 && layer_blurs.is_empty() && !can_leaf_opacity(n) {
-        scene.unsupported("node-opacity", format!("`{}` is at {} opacity with more than one paint", n.name, n.opacity));
-        return;
-    }
-    let node_opacity = (opacity * n.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    // then composites it), so it does not need the plain-leaf rule. A leaf with more than one
+    // paint cannot fold its alpha into each paint (the strokes would double-composite over the
+    // fill); it gets a bounded group at its Z position instead, exactly like Figma's partial
+    // composite tile, and the group alpha is applied once.
+    let leaf_layer = !container
+        && !n.is_mask
+        && n.opacity < 0.999
+        && layer_blurs.is_empty()
+        && backdrops.is_empty()
+        && !can_leaf_opacity(n);
+    let node_opacity = if leaf_layer { opacity.clamp(0.0, 1.0) } else { (opacity * n.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0) };
+    let leaf_start = leaf_layer.then_some(scene.items.len());
     if n.bound.keys().any(|k| k.starts_with("fills")) {
         scene.unsupported("variable-fill", format!("`{}` has a fill bound to a variable", n.name));
     }
@@ -561,6 +567,14 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // part of `emit_text`.
     if n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {
         emit_stroke(doc, n, m, clip, node_opacity, scene);
+    }
+
+    if let Some(start) = leaf_start {
+        let items: Vec<crate::scene::Item> = scene.items.split_off(start);
+        if !items.is_empty() {
+            let bounds = crate::scene::items_bounds(&items).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            scene.push_group(GroupNode { items, opacity: n.opacity.clamp(0.0, 1.0), blend: n.blend, bounds });
+        }
     }
 }
 
@@ -1655,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_translucent_leaf_with_a_stroke_falls_back() {
+    fn a_translucent_leaf_with_a_stroke_becomes_a_bounded_group() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let rect = doc.create(page, NodeKind::Rectangle, "Card", 20.0, 20.0, 60.0, 40.0).expect("rect");
@@ -1666,8 +1680,19 @@ mod tests {
             n.opacity = 0.5;
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported(), "the stroke over the fill would composite twice");
-        assert!(scene.unsupported_features().iter().any(|u| u.feature == "node-opacity"));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        assert_eq!(scene.group_count(), 1, "the fill and stroke must be composited once at 0.5");
+        let [crate::scene::Item::Group(group)] = &scene.items[..] else {
+            panic!("the translucent leaf should be one bounded group");
+        };
+        assert_eq!(group.opacity, 0.5_f32);
+        assert_eq!(group.items.len(), 2, "the group keeps the fill and the stroke");
+        assert!(group.items.iter().all(|item| match item {
+            crate::scene::Item::Shape(shape) => (shape.opacity - 1.0).abs() < 1e-4,
+            crate::scene::Item::Mesh(mesh) => (mesh.opacity - 1.0).abs() < 1e-4,
+            _ => false,
+        }));
+        assert!(group.bounds[2] < 200.0 && group.bounds[3] < 200.0, "the composite is bounded, not frame-sized: {:?}", group.bounds);
     }
 
     #[test]
