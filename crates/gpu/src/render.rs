@@ -2841,12 +2841,16 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         let corner = |x: f32, y: f32| [a * x + c * y + tx, b * x + d * y + ty];
         let (tl, tr) = (corner(0.0, 0.0), corner(sw, 0.0));
         let (br, bl) = (corner(sw, sh), corner(0.0, sh));
+        // The box's size as it lands on screen: `size` is in the matrix's local units, so each axis
+        // scales with the length of its column. A material measures its own features against this,
+        // not against a document-space box that means nothing at 256×.
+        let (dw, dh) = (sw * (a * a + b * b).sqrt(), sh * (c * c + d * d).sqrt());
         let values: [f32; 20] = [
             tl[0], tl[1], 0.0, 0.0, //
             tr[0], tr[1], 1.0, 0.0, //
             br[0], br[1], 1.0, 1.0, //
             bl[0], bl[1], 0.0, 1.0, //
-            sw, sh, 1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32,
+            dw, dh, 1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32,
         ];
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material host"),

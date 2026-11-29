@@ -35,8 +35,48 @@ use crate::scene::{
 /// The deepest subtree walked; a document that nests deeper is a broken file and a fallback.
 const MAX_DEPTH: usize = 256;
 
+/// The nodes this build should draw as external materials, with the WGSL already loaded.
+///
+/// The document itself only stores "this node has a material, here is its file and its parameter
+/// values" in `plugin_data`, which this crate does not parse — the front end that owns that format
+/// reads the files and hands the sources over here. A node listed here is drawn as
+/// [`crate::Item::Material`] **instead of** being left for a whole-page composite pass, so the two
+/// channels cannot both paint it.
+#[derive(Clone, Debug, Default)]
+pub struct Materials {
+    entries: Vec<(NodeId, String, String)>,
+}
+
+impl Materials {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `key` identifies the compiled program (the file path); `source` is what is on disk now.
+    pub fn add(&mut self, node: NodeId, key: impl Into<String>, source: impl Into<String>) {
+        self.entries.push((node, key.into(), source.into()));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&self, node: NodeId) -> Option<(&str, &str)> {
+        self.entries.iter().find(|(id, _, _)| *id == node).map(|(_, key, source)| (key.as_str(), source.as_str()))
+    }
+}
+
 /// Build the frame of `page` as `view` shows it.
 pub fn build(doc: &Document, page: NodeId, view: &Viewport) -> Scene {
+    build_with(doc, page, view, &Materials::default())
+}
+
+/// Build the frame of `page`, drawing `materials`' nodes as material items in place.
+pub fn build_with(doc: &Document, page: NodeId, view: &Viewport, materials: &Materials) -> Scene {
     let mut scene = Scene::new(view.width, view.height);
     let Some(page_node) = doc.node(page) else {
         scene.unsupported("page", "this page is not in the document");
@@ -51,20 +91,30 @@ pub fn build(doc: &Document, page: NodeId, view: &Viewport) -> Scene {
         (c[0] * c[0] + c[1] * c[1]).sqrt()
     };
     let runs = doc.paint_runs(page_node);
-    walk_list(doc, &page_node.children, &runs, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0);
+    walk_list(doc, &page_node.children, &runs, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0, materials);
+    if items_material_in_group(&scene.items) {
+        // A material reads the frame under its node; inside an isolated group layer that frame is
+        // the layer's own transparent target, so the material would read nothing (or itself).
+        scene.unsupported("material-group", "a material is nested inside an isolated group layer");
+    }
     scene.merge_adjacent_plain_rectangles();
     scene
 }
 
 /// Build one subtree (not the page), transparent where nothing paints — animated export frames.
 pub fn build_subtree(doc: &Document, id: NodeId, view: &Viewport) -> Scene {
+    build_subtree_with(doc, id, view, &Materials::default())
+}
+
+/// [`build_subtree`], drawing `materials`' nodes as material items in place.
+pub fn build_subtree_with(doc: &Document, id: NodeId, view: &Viewport, materials: &Materials) -> Scene {
     let mut scene = Scene::new(view.width, view.height);
     let view_xf = view.affine();
     let scale = {
         let c = view_xf.as_coeffs();
         (c[0] * c[0] + c[1] * c[1]).sqrt()
     };
-    walk(doc, id, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0, false);
+    walk(doc, id, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0, false, materials);
     scene.merge_adjacent_plain_rectangles();
     scene
 }
@@ -302,6 +352,16 @@ fn items_contain_mask(items: &[crate::scene::Item]) -> bool {
     })
 }
 
+/// Whether a material ended up inside an isolated group layer. Its backdrop there is the layer, not
+/// the document, so the frame has to go to the CPU rather than draw a material that reads nothing.
+fn items_material_in_group(items: &[crate::scene::Item]) -> bool {
+    items.iter().any(|item| match item {
+        crate::scene::Item::Group(group) => items_material_in_group(&group.items) || group.items.iter().any(|i| matches!(i, crate::scene::Item::Material(_))),
+        crate::scene::Item::Mask(mask) => items_material_in_group(&mask.content) || items_material_in_group(&mask.mask),
+        _ => false,
+    })
+}
+
 /// Whether a descendant paints in a blend mode that must see the group's transparent base rather
 /// than the document behind it. Only then does a normal, fully opaque container need isolation;
 /// every other container is just a Z range and draws its children straight into the current target.
@@ -315,12 +375,12 @@ fn subtree_has_blend(doc: &Document, n: &Node) -> bool {
 /// Draw a group with opacity or a non-normal blend as one isolated layer. Also records why the
 /// group cannot be layered when it cannot, so the whole frame falls back to the CPU.
 #[allow(clippy::too_many_arguments)]
-fn emit_group_layer(doc: &Document, n: &Node, view_xf: Affine, scale: f64, inner: Clip, depth: usize, layerable: bool, scene: &mut Scene) {
+fn emit_group_layer(doc: &Document, n: &Node, view_xf: Affine, scale: f64, inner: Clip, depth: usize, layerable: bool, scene: &mut Scene, materials: &Materials) {
     if layerable {
         let mut group = Scene::new(scene.width, scene.height);
         if !n.hides_contents() {
             let runs = doc.paint_runs(n);
-            walk_list(doc, &n.children, &runs, view_xf, scale, inner, 1.0, &mut group, depth + 1);
+            walk_list(doc, &n.children, &runs, view_xf, scale, inner, 1.0, &mut group, depth + 1, materials);
         }
         group.merge_adjacent_plain_rectangles();
         if group.is_supported() && !items_contain_mask(&group.items) {
@@ -402,7 +462,7 @@ fn shadow_geometry_fits(
     sigma.is_finite() && sigma >= 0.0
 }
 
-fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opacity: f32, scene: &mut Scene, depth: usize, allow_mask: bool) {
+fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opacity: f32, scene: &mut Scene, depth: usize, allow_mask: bool, materials: &Materials) {
     if depth > MAX_DEPTH {
         scene.unsupported("depth", format!("a subtree nests deeper than {MAX_DEPTH}"));
         return;
@@ -479,7 +539,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // Group opacity or a non-normal blend becomes an isolated layer. Children draw transparent,
     // then one composite applies the group alpha and blend mode exactly once.
     if needs_layer {
-        emit_group_layer(doc, n, view_xf, scale, inner, depth, layerable, scene);
+        emit_group_layer(doc, n, view_xf, scale, inner, depth, layerable, scene, materials);
         return;
     }
 
@@ -538,6 +598,38 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
         scene.unsupported("effect", format!("`{}` carries a texture effect this build cannot draw", n.name));
     }
 
+    // An external material is the node's own surface: it paints over the fills it is applied to and
+    // under the inner shadow, the children and the stroke. It reads the frame as it stands, so the
+    // node's own pixels are already under it — the material replaces them by painting on top, and
+    // nothing below or behind the node was ever removed.
+    if let Some((key, source)) = materials.get(id) {
+        // Things the item cannot honour yet. Each is a real difference from the CPU, so the frame
+        // asks for the CPU instead of drawing a version that is quietly wrong.
+        let reason = if !sized {
+            Some("has no box".to_string())
+        } else if container {
+            Some("is a container".to_string())
+        } else if leaf_layer {
+            Some("is faded by its own opacity".to_string())
+        } else if !inner.is_none() {
+            Some("is clipped".to_string())
+        } else {
+            None
+        };
+        match reason {
+            Some(why) => scene.unsupported("material", format!("`{}` {why}", n.name)),
+            None => {
+                let program = scene.material(key.to_string(), source.to_string());
+                scene.items.push(crate::Item::Material(crate::scene::MaterialNode {
+                    mat: crate::scene::matrix(m),
+                    size: [w as f32, h as f32],
+                    clip: inner,
+                    program,
+                }));
+            }
+        }
+    }
+
     // Inner shadows paint over the fills, under the children and the stroke, like the CPU.
     emit_shadow_layer(n, &inner_shadows, shape, m, w, h, scale, clip, true, scene.width, scene.height, scene);
 
@@ -545,7 +637,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // A section whose contents are hidden paints its own box only; its children are not walked.
     if !hidden && !matches!(n.kind, NodeKind::BooleanOp { .. }) {
         let runs = doc.paint_runs(n);
-        walk_list(doc, &n.children, &runs, view_xf, scale, inner, node_opacity, scene, depth + 1);
+        walk_list(doc, &n.children, &runs, view_xf, scale, inner, node_opacity, scene, depth + 1, materials);
     }
 
     // Strokes paint over the node's children, like the CPU. Text strokes follow its glyphs and are
@@ -1369,18 +1461,19 @@ fn walk_list(
     opacity: f32,
     scene: &mut Scene,
     depth: usize,
+    materials: &Materials,
 ) {
     for run in runs {
         let Some(&first_id) = children.get(run.start) else { continue };
         let Some(node) = doc.node(first_id) else {
-            walk(doc, first_id, view_xf, scale, clip, opacity, scene, depth + 1, false);
+            walk(doc, first_id, view_xf, scale, clip, opacity, scene, depth + 1, false, materials);
             continue;
         };
         if !node.is_mask || !node.visible {
             // A normal run is one child; walking its whole range keeps any unexpected grouping
             // from dropping a sibling.
             for &id in &children[run.clone()] {
-                walk(doc, id, view_xf, scale, clip, opacity, scene, depth + 1, false);
+                walk(doc, id, view_xf, scale, clip, opacity, scene, depth + 1, false, materials);
             }
             continue;
         }
@@ -1421,10 +1514,10 @@ fn walk_list(
             continue;
         }
         let mut mask_scene = Scene::new(scene.width, scene.height);
-        walk(doc, first_id, view_xf, scale, clip, opacity, &mut mask_scene, depth + 1, true);
+        walk(doc, first_id, view_xf, scale, clip, opacity, &mut mask_scene, depth + 1, true, materials);
         let mut content = Scene::new(scene.width, scene.height);
         for &child in &children[start..end] {
-            walk(doc, child, view_xf, scale, clip, opacity, &mut content, depth + 1, false);
+            walk(doc, child, view_xf, scale, clip, opacity, &mut content, depth + 1, false, materials);
         }
         mask_scene.merge_adjacent_plain_rectangles();
         content.merge_adjacent_plain_rectangles();

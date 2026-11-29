@@ -107,9 +107,50 @@ fn a_rotated_material_turns_with_its_node() {
     assert_eq!(off_left, [255, 0, 0, 255], "the rotated quad left its node's box: {off_left:?}");
 }
 
-/// A material that asks for bindings this build does not have (a texture, an extra uniform) is
-/// refused by name. The refusal must be visible in the frame — the node paints nothing — and it
+/// A material that asks for bindings this build does not have (a texture, an extra uniform) is/// refused by name. The refusal must be visible in the frame — the node paints nothing — and it
 /// must not be a hole either: what was under the node stays exactly as it was.
+/// The document front end hands a bound node's source over, and the material lands **where the
+/// node is** — one item, at the node's place in the order, over the node's own fill.
+#[test]
+fn a_bound_node_becomes_one_material_item_at_its_place() {
+    use figcraft_gpu::doc_scene;
+
+    let (mut doc, page) = backdrop();
+    let id = {
+        use figcraft_color::{Color, Paint};
+        use figcraft_doc::NodeKind;
+        let id = doc.create(page, NodeKind::Rectangle, "Material", 50.0, 20.0, 100.0, 60.0).expect("node");
+        if let Ok(n) = doc.get_mut(id) {
+            n.fills = vec![Paint::solid(Color::new(0.0, 0.0, 1.0, 1.0))];
+        }
+        id
+    };
+    let mut materials = doc_scene::Materials::new();
+    materials.add(id, "test/ramp.wgsl", RAMP);
+    let scene = doc_scene::build_with(&doc, page, &viewport(), &materials);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+    assert_eq!(scene.items.iter().filter(|item| matches!(item, Item::Material(_))).count(), 1, "the bound node is not one item");
+    assert_eq!(scene.materials.len(), 1);
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("bound material");
+    let w = viewport().width as usize;
+    let covered = at(frame.as_slice(), 145, 50, w);
+    let clear = at(frame.as_slice(), 100, 10, w);
+    let past = at(frame.as_slice(), 152, 50, w);
+    eprintln!("covered {covered:?} clear {clear:?} past-node {past:?}");
+    // The node's own blue fill is replaced by the material's ramp at its right edge.
+    assert!(covered[0] > 215 && covered[2] < 40, "the material is not over the node's fill: {covered:?}");
+    assert_eq!(clear, [255, 0, 0, 255], "the page above the node changed");
+    assert_eq!(past, [255, 0, 0, 255], "the material bled past the node");
+
+    let why = scene.tile_unsafe_reason(4096).expect("a material must refuse tiling");
+    assert!(why.contains("material"), "unexpected refusal: {why}");
+}
+
 #[test]
 fn a_material_with_bindings_of_its_own_is_refused_not_guessed() {
     let (doc, page) = backdrop();

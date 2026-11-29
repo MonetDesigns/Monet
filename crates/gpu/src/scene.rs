@@ -494,7 +494,8 @@ pub struct GroupNode {
 pub struct MaterialNode {
     /// Node-local device pixels → the frame (rotation included).
     pub mat: [f32; 6],
-    /// The node's own size in device pixels; the quad's local corner is `(0, 0)`.
+    /// The node's box in the matrix's local units — the same units `mat` consumes, so `mat * (size)`
+    /// is the far corner in device pixels.
     pub size: [f32; 2],
     pub clip: Clip,
     /// Index into [`Scene::materials`].
@@ -1397,7 +1398,10 @@ impl Scene {
     /// are larger than the device limit.
     pub fn has_tile_unsafe_effects(&self) -> bool {
         count_items(&self.items, &|item| {
-            matches!(item, Item::Shadow(_) | Item::Blur(_) | Item::ProgressiveBlur(_) | Item::Backdrop(_) | Item::Noise(_) | Item::Texture(_))
+            matches!(
+                item,
+                Item::Shadow(_) | Item::Blur(_) | Item::ProgressiveBlur(_) | Item::Backdrop(_) | Item::Noise(_) | Item::Texture(_) | Item::Material(_)
+            )
         }) > 0
     }
 
@@ -1408,6 +1412,7 @@ impl Scene {
     /// texture are procedural for the same reason. Backdrop, glass frost and progressive blur read
     /// the frame's own pixels up to `2 sigma + 1` around their box; a tile carries only `bleed` extra
     /// pixels, so a wider reach would read the neighbouring tile's content as if it were this one's.
+    /// A material reads the *whole* frame under its node, so no bleed can bound it.
     /// Refusing with the needed bleed beats a seam the caller cannot see.
     pub fn tile_unsafe_reason(&self, bleed: u32) -> Option<String> {
         fn walk(items: &[Item], worst: &mut Option<(&'static str, f32)>) {
@@ -1416,6 +1421,9 @@ impl Scene {
                     Item::Backdrop(node) => Some(("backdrop", node.sigma)),
                     Item::Glass(node) => Some(("glass-frost", node.frost_sigma)),
                     Item::ProgressiveBlur(node) => Some(("progressive-blur", node.s0.max(node.s1))),
+                    // `f32::INFINITY` rather than a made-up reach: a material samples the backdrop
+                    // at coordinates it chooses, so the frame edge is its only bound.
+                    Item::Material(_) => Some(("material", f32::INFINITY)),
                     _ => None,
                 };
                 if let Some((feature, sigma)) = entry {
@@ -1437,6 +1445,9 @@ impl Scene {
         let mut worst = None;
         walk(&self.items, &mut worst);
         let (feature, reach) = worst?;
+        if !reach.is_finite() {
+            return Some(format!("{feature} reads the whole frame under its node, so no tile overlap can bound it"));
+        }
         let needed = reach.ceil() as u32;
         (needed > bleed).then(|| format!("{feature} reads {needed} px around its box but tiles only overlap by {bleed}"))
     }
