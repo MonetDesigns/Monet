@@ -19,6 +19,7 @@ figcraft-geom = { workspace = true }
 figcraft-color = { workspace = true }
 figcraft-doc = { workspace = true }
 figcraft-render = { workspace = true }
+figcraft-pipeline = { workspace = true }
 figcraft-text = { workspace = true }
 figcraft-pathops = { workspace = true }
 log = { workspace = true }

@@ -2529,6 +2529,7 @@ dependencies = [
  "figcraft-format",
  "figcraft-geom",
  "figcraft-pathops",
+ "figcraft-pipeline",
  "figcraft-render",
  "figcraft-text",
  "log",

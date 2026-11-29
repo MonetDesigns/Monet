@@ -31,6 +31,9 @@ pub mod prefs;
 pub mod scene;
 
 #[cfg(feature = "wgpu")]
+pub mod pipeline_backend;
+
+#[cfg(feature = "wgpu")]
 pub mod render;
 
 pub use backend::{Capability, DeviceClass};
