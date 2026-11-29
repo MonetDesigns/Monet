@@ -1524,8 +1524,17 @@ pub(super) fn patch_job(doc: Arc<Document>, page: NodeId, view: View, bands: &[f
 }
 
 /// `job` 整个视图的粗预览。
+///
+/// 先在 GPU 上试着画这一帧：同一份 scene、只是尺度减半，支持度判定和精修完全一致，代价从
+/// 「CPU 粗栅格 0.8–2.3 s」降到几毫秒。极端缩放下 `full_ms` 一过阈值就会每一步都要粗预览，
+/// 那条慢路径正是用户看到的「放大要等几秒」；GPU 接得住时就没有这段等待。
 pub fn preview_with(job: &Job, retained: &mut Retained) -> Option<Done> {
     let view = coarse_view(&job.view);
+    #[cfg(feature = "gpu")]
+    if let Some(mut d) = run_gpu(job, &view) {
+        d.coarse = true;
+        return Some(d);
+    }
     guarded(retained, |r| run(job, &view, r, true, None))
 }
 

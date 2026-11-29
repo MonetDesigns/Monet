@@ -340,6 +340,7 @@ pub struct BlurGradient {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlassNode {
     pub mat: [f32; 6],
+    /// The pane's box in device pixels — the shader measures `frag` against `origin + size * 0.5`.
     pub size: [f32; 2],
     pub shape: ShapeKind,
     pub clip: Clip,

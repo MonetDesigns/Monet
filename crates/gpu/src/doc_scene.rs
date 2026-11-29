@@ -1121,7 +1121,10 @@ fn glass(
     let bevel = scale as f32;
     scene.push_glass(GlassNode {
         mat: crate::scene::matrix(m),
-        size: [w as f32, h as f32],
+        // The shader works in device pixels: `frag - (origin + half)` with `origin`, `radius` and
+        // `bevel` already in device units. `size` must match them, or a pane at 4× is drawn at a
+        // quarter of its box and the frost disappears behind a tiny lens.
+        size: [(w * scale) as f32, (h * scale) as f32],
         shape,
         clip,
         shape_params: [radius, depth, bevel, g.refraction as f32],
@@ -1162,7 +1165,7 @@ fn emit_path_fills(doc: &Document, n: &Node, m: Affine, inner: Clip, opacity: f3
         // No fillable geometry (a line's box, say): the CPU paints nothing either.
         return;
     };
-    let tris = geometry::tessellate(&path, rule);
+    let tris = geometry::tessellate(&path, rule, m.determinant().abs().sqrt());
     if tris.is_empty() {
         return;
     }
@@ -1186,7 +1189,7 @@ fn emit_stroke(doc: &Document, n: &Node, m: Affine, inner: Clip, opacity: f32, s
     let Some((path, rule)) = geometry::stroke_outline(doc, n) else {
         return;
     };
-    let tris = geometry::tessellate(&path, rule);
+    let tris = geometry::tessellate(&path, rule, m.determinant().abs().sqrt());
     if tris.is_empty() {
         return;
     }
@@ -1256,7 +1259,7 @@ fn push_path(
     scene: &mut Scene,
     what: &str,
 ) {
-    let tris = geometry::tessellate(path, rule);
+    let tris = geometry::tessellate(path, rule, m.determinant().abs().sqrt());
     if tris.is_empty() {
         return;
     }
