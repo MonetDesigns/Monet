@@ -880,6 +880,8 @@ struct BackdropResources {
     pong_view: wgpu::TextureView,
     /// Six passes: inputs are frame → ping → pong → ping → pong → ping.
     blur_binds: Vec<wgpu::BindGroup>,
+    /// The same six passes for the prefix-sum compute blur; a wide frost takes this path.
+    blur_compute_binds: Vec<wgpu::BindGroup>,
     /// Kept alive for the bind groups' uniform buffers.
     _blur_params: Vec<wgpu::Buffer>,
     /// The final blurred texture, sampled at the node's box.
@@ -2296,7 +2298,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
+                usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::STORAGE_BINDING,
                 view_formats: &[],
             })
         };
@@ -2307,9 +2309,11 @@ impl Renderer {
 
         let radii = box_radii(sigma);
         let mut blur_binds = Vec::with_capacity(6);
+        let mut blur_compute_binds = Vec::with_capacity(6);
         let mut blur_params = Vec::with_capacity(6);
         let inputs: [&wgpu::TextureView; 6] = [source, &ping_view, &pong_view, &ping_view, &pong_view, &ping_view];
-        for (i, input) in inputs.iter().enumerate() {
+        let outputs: [&wgpu::TextureView; 6] = [&ping_view, &pong_view, &ping_view, &pong_view, &ping_view, &pong_view];
+        for (i, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
             let params = [radii[i % 3] as i32, i32::from(i < 3), 0, 0];
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("backdrop blur params"),
@@ -2326,7 +2330,17 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
                 ],
             });
+            let compute = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("backdrop blur compute"),
+                layout: &self.blur_compute_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(output) },
+                    wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+                ],
+            });
             blur_binds.push(bind);
+            blur_compute_binds.push(compute);
             blur_params.push(buffer);
         }
 
@@ -2335,7 +2349,7 @@ impl Renderer {
             layout: &self.backdrop_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pong_view) }],
         });
-        Some(BackdropResources { _ping: ping, ping_view, _pong: pong, pong_view, blur_binds, _blur_params: blur_params, draw_bind })
+        Some(BackdropResources { _ping: ping, ping_view, _pong: pong, pong_view, blur_binds, blur_compute_binds, _blur_params: blur_params, draw_bind })
     }
 
     /// The uniform and bind group for one glass pane over an already-blurred backdrop.
@@ -3342,24 +3356,35 @@ impl Renderer {
                         continue;
                     };
                     drop(pass);
-                    for (k, blur_bind) in res.blur_binds.iter().enumerate() {
-                        let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
-                        let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("glass frost"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                        blur_pass.set_pipeline(&self.blur_pipeline);
-                        blur_pass.set_bind_group(0, blur_bind, &[]);
-                        blur_pass.draw(0..3, 0..1);
+                    let compute = frost > 24.0;
+                    for k in 0..res.blur_binds.len() {
+                        if compute {
+                            let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
+                            let (gx, gy) = if k < 3 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
+                            let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass frost"), timestamp_writes: None });
+                            blur_pass.set_pipeline(&self.blur_compute);
+                            blur_pass.set_bind_group(0, blur_bind, &[]);
+                            blur_pass.dispatch_workgroups(gx, gy, 1);
+                        } else {
+                            let Some(blur_bind) = res.blur_binds.get(k) else { break };
+                            let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
+                            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("glass frost"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            blur_pass.set_pipeline(&self.blur_pipeline);
+                            blur_pass.set_bind_group(0, blur_bind, &[]);
+                            blur_pass.draw(0..3, 0..1);
+                        }
                     }
                     let (glass_uniform, glass_draw) = self.glass_bind(w, h, &plan, &res.pong_view);
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3395,24 +3420,35 @@ impl Renderer {
                     // over the same samples and show it through the box.
                     drop(pass);
                     if let Some(res) = self.backdrop_resources(w, h, sigma, &target.view) {
-                        for (k, blur_bind) in res.blur_binds.iter().enumerate() {
-                            let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
-                            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("backdrop blur"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                                })],
-                                depth_stencil_attachment: None,
-                                timestamp_writes: None,
-                                occlusion_query_set: None,
-                                multiview_mask: None,
-                            });
-                            blur_pass.set_pipeline(&self.blur_pipeline);
-                            blur_pass.set_bind_group(0, blur_bind, &[]);
-                            blur_pass.draw(0..3, 0..1);
+                        let compute = sigma > 24.0;
+                        for k in 0..res.blur_binds.len() {
+                            if compute {
+                                let Some(blur_bind) = res.blur_compute_binds.get(k) else { break };
+                                let (gx, gy) = if k < 3 { (w.div_ceil(256), h) } else { (h.div_ceil(256), w) };
+                                let mut blur_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("backdrop blur"), timestamp_writes: None });
+                                blur_pass.set_pipeline(&self.blur_compute);
+                                blur_pass.set_bind_group(0, blur_bind, &[]);
+                                blur_pass.dispatch_workgroups(gx, gy, 1);
+                            } else {
+                                let Some(blur_bind) = res.blur_binds.get(k) else { break };
+                                let view = if k % 2 == 0 { &res.ping_view } else { &res.pong_view };
+                                let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("backdrop blur"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view,
+                                        depth_slice: None,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                    multiview_mask: None,
+                                });
+                                blur_pass.set_pipeline(&self.blur_pipeline);
+                                blur_pass.set_bind_group(0, blur_bind, &[]);
+                                blur_pass.draw(0..3, 0..1);
+                            }
                         }
                         backdrops.push(res);
                     }
