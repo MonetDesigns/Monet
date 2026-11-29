@@ -54,6 +54,7 @@ fn wgsl(name: &str) -> String {
         "mesh.wgsl" => include_str!("shaders/mesh.wgsl").to_string(),
         "blur.wgsl" => include_str!("shaders/blur.wgsl").to_string(),
         "blur_compute.wgsl" => include_str!("shaders/blur_compute.wgsl").to_string(),
+        "rect_blur.wgsl" => include_str!("shaders/rect_blur.wgsl").to_string(),
         "shadow.wgsl" => include_str!("shaders/shadow.wgsl").to_string(),
         "inner.wgsl" => include_str!("shaders/inner.wgsl").to_string(),
         "backdrop.wgsl" => include_str!("shaders/backdrop.wgsl").to_string(),
@@ -1185,6 +1186,12 @@ impl Renderer {
         let blur_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("figcraft-gpu-blur-compute"),
             source: wgpu::ShaderSource::Wgsl(wgsl("blur_compute.wgsl").into()),
+        });
+        // Not a pipeline yet: this module is the ported reference of Figma's rounded-rectangle blur.
+        // Building it here keeps its WGSL under the compiler, so the port cannot rot silently.
+        let _rect_blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("figcraft-gpu-rect-blur"),
+            source: wgpu::ShaderSource::Wgsl(wgsl("rect_blur.wgsl").into()),
         });
 
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
