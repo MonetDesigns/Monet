@@ -50,7 +50,7 @@ fn material_item(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str)
 
 fn material_item_with_user(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str, user: [f32; 16]) -> u32 {
     let program = scene.material("test/ramp.wgsl", source);
-    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program, user }));
+    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program, user, expand: 0.0 }));
     program
 }
 

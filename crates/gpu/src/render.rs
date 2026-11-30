@@ -2887,15 +2887,15 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         let [a, b, c, d, tx, ty] = plan.mat;
         let (sw, sh) = (plan.size[0], plan.size[1]);
         let corner = |x: f32, y: f32| [a * x + c * y + tx, b * x + d * y + ty];
-        let (tl, tr) = (corner(0.0, 0.0), corner(sw, 0.0));
-        let (br, bl) = (corner(sw, sh), corner(0.0, sh));
-        // The box's size as it lands on screen: `size` is in the matrix's local units, so each axis
-        // scales with the length of its column. A material measures its own features against this,
-        // not against a document-space box that means nothing at 256×.
         let (dw, dh) = (sw * (a * a + b * b).sqrt(), sh * (c * c + d * d).sqrt());
         // 文档单位 ↔ 设备像素：`size` 是矩阵的局部单位（= 文档单位），`dw/dh` 是它在屏幕上
         // 落成的设备像素。材质（噪声、网格、阴影核）按文档尺寸谈“一个单元多大”，不按屏幕。
         let per_doc = if sw > 1e-6 { dw / sw } else { 1.0 };
+        // 材质会画出框外多少：Figma 在顶点阶段按 `blurRadius` 外扩 quad，这里同理——`expand`
+        // 是文档 px，换成设备像素后沿两条本地轴各撑开一圈，`c0..c3` 就是外扩后的四角。
+        let e = plan.expand.max(0.0) * per_doc;
+        let (tl, tr) = (corner(-e, -e), corner(sw + e, -e));
+        let (br, bl) = (corner(sw + e, sh + e), corner(-e, sh + e));
         let values: [f32; 40] = [
             tl[0], tl[1], 0.0, 0.0, //
             tr[0], tr[1], 1.0, 0.0, //
@@ -2906,7 +2906,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             plan.user[4], plan.user[5], plan.user[6], plan.user[7],
             plan.user[8], plan.user[9], plan.user[10], plan.user[11],
             plan.user[12], plan.user[13], plan.user[14], plan.user[15],
-            per_doc, 1.0 / per_doc.max(1e-6), 0.0, 0.0,
+            per_doc, 1.0 / per_doc.max(1e-6), plan.expand.max(0.0), 0.0,
         ];
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material host"),

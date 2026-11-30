@@ -632,7 +632,10 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
             Some(why) => scene.unsupported("material", format!("`{}` {why}", n.name)),
             None => {
                 let program = scene.material(key.to_string(), source.to_string());
-                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(m), size: [w as f32, h as f32], clip: inner, program, user });
+                // 文本的 `width/height` 是**排版容器**（frame 给的那个框），不是文本自己占的盒。
+                // 材质画的是这个节点，所以按排版结果取盒，并把排版基线的位移并进矩阵。
+                let (mw, mh, mm) = material_box(n, m);
+                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(mm), size: [mw as f32, mh as f32], clip: inner, program, user, expand: material_expand(&source, &user) });
             }
         }
     }
@@ -2423,4 +2426,46 @@ mod tests {
         assert!(!scene.is_supported(), "the layer's children would be part of what the CPU scatters");
         assert!(scene.unsupported_features().iter().any(|u| u.feature == "effect"));
     }
+}
+
+/// 材质会画出自己框外多少：材质在源码里声明 `// @fx expand u.blur u.spread u.dx u.dy`，
+/// 把这些参数取绝对值求和（文档 px）。名字按 `@fx param u.<field>` 的声明顺序对上 `user`
+/// 里的槽位——和 host 装控件的顺序是同一条规则，所以不需要第二张表。
+/// Figma 对应的是顶点阶段按 `blurRadius` 外扩 quad；这边把它变成材质自己的声明。
+pub(crate) fn material_expand(source: &str, user: &[f32; 16]) -> f32 {
+    let mut names: Vec<&str> = Vec::new();
+    let mut wanted: Vec<&str> = Vec::new();
+    for line in source.lines() {
+        let Some(rest) = line.trim().strip_prefix("// @fx ") else { continue };
+        let mut it = rest.split_whitespace();
+        match it.next() {
+            Some("param") => {
+                if let Some(field) = it.next() {
+                    names.push(field);
+                }
+            }
+            Some("expand") => wanted.extend(it),
+            _ => {}
+        }
+    }
+    let mut sum = 0.0;
+    for want in wanted {
+        if let Some(i) = names.iter().position(|n| *n == want) {
+            sum += user.get(i).copied().unwrap_or(0.0).abs();
+        }
+    }
+    sum
+}
+
+/// 材质拿到的盒：文本用**排版结果**（文本自己占的盒 + 基线位移），其他节点用布局盒。
+/// `Node::width/height` 对文本是排版容器（frame 给的那个框），拿它当盒会把材质画满整框。
+fn material_box(n: &Node, m: Affine) -> (f64, f64, Affine) {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        if let Some((layout, dy)) = figcraft_text::layout_node(n) {
+            if layout.width > 0.0 && layout.height > 0.0 {
+                return (layout.width, layout.height, m * Affine::translate((0.0, dy)));
+            }
+        }
+    }
+    (n.width, n.height, m)
 }

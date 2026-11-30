@@ -504,6 +504,10 @@ pub struct MaterialNode {
     /// `host.user0..user3` 里读。装的是界面上的原始值（滑杆读到的那个数），缩放（`v/100` 之类）
     /// 由材质自己写——item 契约不猜任何材质的量纲。
     pub user: [f32; 16],
+    /// 这个材质会画出自己的框外多少（文档 px，四边等量）。Figma 的顶点阶段就是这么做的：
+    /// `ROUNDED_RECTANGLE_BLUR` 把 quad 四边各外扩 `blurRadius` 才不会被框切掉。
+    /// host 只负责把 quad 撑开，撑多少由材质自己声明（`// @fx expand u.blur …`）。
+    pub expand: f32,
 }
 
 /// One material program a scene draws. `source` is the material's own WGSL; the host adds the
