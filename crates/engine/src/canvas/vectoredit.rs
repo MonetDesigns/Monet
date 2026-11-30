@@ -130,6 +130,40 @@ pub struct VectorEdit {
     /// The active layer's [`VectorNetwork::topology_key`] when `regions` and `region_hover` were
     /// set: region indexes only hold while it stays the same.
     pub region_topo: u64,
+    /// Primitives converted on the way in, kept so leaving without a single edit puts the shape
+    /// (kind, box and corner radii) back instead of leaving a vector behind.
+    pub restore: Vec<ShapeRestore>,
+}
+
+/// A primitive converted to a vector by [`begin_many`], with the state it must still have for the
+/// conversion to count as untouched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeRestore {
+    pub id: NodeId,
+    /// The layer as it was: what an untouched edit mode puts back.
+    pub kind: NodeKind,
+    pub corners: Corners,
+    pub transform: Affine,
+    pub width: f64,
+    pub height: f64,
+    pub stroke_align: StrokeAlign,
+    /// The converted state at entry: while the layer still matches it, nothing was edited.
+    pub vector: VectorNetwork,
+    pub vector_corners: Corners,
+    pub vector_transform: Affine,
+    pub vector_width: f64,
+    pub vector_height: f64,
+}
+
+impl ShapeRestore {
+    /// Whether `n` is still exactly the vector [`ensure_vector`] made of this shape.
+    pub fn untouched(&self, n: &figcraft_doc::Node) -> bool {
+        matches!(&n.kind, NodeKind::Vector { network } if network == &self.vector)
+            && n.corners == self.vector_corners
+            && n.transform == self.vector_transform
+            && n.width == self.vector_width
+            && n.height == self.vector_height
+    }
 }
 
 /// A layer in edit mode with its selected points and segments.
@@ -168,6 +202,7 @@ impl VectorEdit {
             region_vertices: vec![],
             region_hover: None,
             region_topo: 0,
+            restore: vec![],
         }
     }
 
@@ -554,15 +589,42 @@ pub fn enter_targets(doc: &Document, sel: &[NodeId]) -> Option<Vec<NodeId>> {
 pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
     let before = s.ds()?.doc.clone();
     let mut edited = Vec::new();
+    // Entering again while editing keeps what the first entry converted.
+    let mut restore = s.ds()?.vector_edit.as_ref().map(|ve| ve.restore.clone()).unwrap_or_default();
     let mut first_err = None;
     for id in ids.iter().take(MAX_EDITED) {
         if edited.contains(id) {
             continue;
         }
+        let original = before.node(*id).cloned();
         // Vectors are left untouched, so editing only them records no undo step.
-        let is_vector = before.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Vector { .. }));
+        let is_vector = original.as_ref().is_some_and(|n| matches!(n.kind, NodeKind::Vector { .. }));
         match if is_vector { Ok(()) } else { ensure_vector(s.doc_mut()?, *id) } {
-            Ok(()) => edited.push(*id),
+            Ok(()) => {
+                // A double-click is not a conversion: remember the primitive, so `end` can put it
+                // back when not a point, handle or box of it was touched.
+                if !is_vector
+                    && let Some(original) = original.filter(|n| restorable(&n.kind))
+                    && let Ok(Some(converted)) = s.doc().map(|d| d.node(*id).cloned())
+                    && let NodeKind::Vector { network } = &converted.kind
+                {
+                    restore.push(ShapeRestore {
+                        id: *id,
+                        kind: original.kind.clone(),
+                        corners: original.corners,
+                        transform: original.transform,
+                        width: original.width,
+                        height: original.height,
+                        stroke_align: original.stroke.align,
+                        vector: network.clone(),
+                        vector_corners: converted.corners,
+                        vector_transform: converted.transform,
+                        vector_width: converted.width,
+                        vector_height: converted.height,
+                    });
+                }
+                edited.push(*id);
+            }
             Err(e) => first_err = first_err.or(Some(e)),
         }
     }
@@ -573,6 +635,7 @@ pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
     let converted = (!std::sync::Arc::ptr_eq(&before, &ds.doc)).then(|| (ds.uid, ds.selection.clone(), ds.page));
     let mut ve = VectorEdit::new(id);
     ve.others = rest.iter().map(|o| EditPart { id: *o, vertices: vec![], segments: vec![] }).collect();
+    ve.restore = restore;
     ds.vector_edit = Some(ve);
     ds.selection = edited.clone();
     ds.text_edit = None;
@@ -592,9 +655,58 @@ fn empty_layers(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     ids.iter().copied().filter(|id| network(doc, *id).is_some_and(|n| n.segments.is_empty())).collect()
 }
 
+/// The shapes a look around edit mode can put back: primitives whose kind carries all they are
+/// (a boolean op's children are gone once it is a vector; an instance is not editable anyway).
+fn restorable(kind: &NodeKind) -> bool {
+    matches!(kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Line)
+}
+
 /// Leave edit mode. Layers whose every point was deleted go with it (the undo step that deleted
-/// the last points brings them back).
+/// the last points brings them back). Primitives no edit touched become their shape again.
 pub fn end(s: &mut Session) -> Result<()> {
+    let live = s.ds().map(|ds| s.live_doc(ds.uid)).unwrap_or(false);
+    let restore = s.ds()?.vector_edit.as_ref().map(|ve| ve.restore.clone()).unwrap_or_default();
+    // Only a look around: the conversion is still the last edit. Anything done since (a point, a
+    // fill, another layer) makes it a real conversion, and the put-back would leave a step that
+    // undoes into a vector.
+    let look_around = live || s.ds()?.history.undo.last().is_some_and(|h| h.label == "Edit vector");
+    let mut put_back = false;
+    if !restore.is_empty()
+        && look_around
+        && let Ok(doc) = s.doc_mut()
+    {
+        for r in &restore {
+            let Ok(n) = doc.get_mut(r.id) else { continue };
+            if !r.untouched(n) {
+                continue;
+            }
+            n.kind = r.kind.clone();
+            n.corners = r.corners;
+            n.transform = r.transform;
+            n.width = r.width;
+            n.height = r.height;
+            // Only converting a line changed its stroke's alignment; a change made while editing
+            // stays.
+            if matches!(&r.kind, NodeKind::Line) && n.stroke.align == StrokeAlign::Center {
+                n.stroke.align = r.stroke_align;
+            }
+            put_back = true;
+        }
+    }
+    if put_back && !live {
+        // The entry's "Edit vector" step is undone by the put-back: drop it and take the document
+        // back, so looking around edit mode leaves no undo step and no unsaved change.
+        let same = {
+            let ds = s.ds()?;
+            ds.history.undo.last().is_some_and(|h| h.label == "Edit vector" && *h.doc == *ds.doc)
+        };
+        if same {
+            let ds = s.ds_mut()?;
+            if let Some(before) = ds.history.undo.pop() {
+                ds.doc = before.doc;
+            }
+        }
+    }
     let empty = {
         let ds = s.ds()?;
         ds.vector_edit.as_ref().map(|ve| empty_layers(&ds.doc, &ve.parts().iter().map(|p| p.id).collect::<Vec<_>>())).unwrap_or_default()
