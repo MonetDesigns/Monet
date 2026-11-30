@@ -40,7 +40,6 @@
 // @fx param u.color_b float 0 1 0.01 0 "Blue"
 // @fx param u.color_a float 0 1 0.01 0.25 "Alpha"
 // @fx param u.knockout float 0 1 1 1 "Knockout"
-// @fx param u.radius float 0 500 1 0 "Corner"
 
 const SAMPLES: i32 = 4;
 const DITHER: f32 = 0.003922; // 1/255
@@ -150,6 +149,18 @@ fn dithered(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     return min(abs(c + vec3(g)), vec3(1.0));
 }
 
+// 宿主自己的圆角（`host.corners` = [tl, tr, br, bl]，文档 px），按片元所在的象限取一个。
+// 影子不再有自己的半径控件：Figma 的 `ROUNDED_RECTANGLE_BLUR` 画的就是宿主形状，半径跟形状走，
+// `spread` 才是在它之上的增减。
+fn corner_at(q: vec2<f32>) -> f32 {
+    let r = host.corners;
+    let right = q.x > 0.0;
+    let bottom = q.y > 0.0;
+    let top = select(r.x, r.y, right);
+    let down = select(r.w, r.z, right);
+    return select(top, down, bottom);
+}
+
 @fragment
 fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
     let nu = normalize(host.c1.xy - host.c0.xy);
@@ -167,14 +178,15 @@ fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) 
     let rgb = vec3(host.user1.y, host.user1.z, host.user1.w);
     let alpha = host.user2.x;
     let knockout = clamp(host.user2.y, 0.0, 1.0);
-    let radius = max(host.user2.z, 0.0);
-    let corner = min(radius, min(half.x, half.y));
-
     // q：0 = 节点中心。
     let q = p - half;
+    let radius = max(corner_at(q), 0.0);
+    let corner = min(radius, min(half.x, half.y));
     // 宿主框的覆盖率（不含 offset/spread）：解析算得出来，所以挖空不用 mask 纹理。
     // `inside` = 这个片元在本节点自己的形状里（`mask.a == 1`），挖空就挖这一块。
-    let inside = step(0.5, coverage(q, half, corner, blur));
+    // 宿主框是**硬边**：Figma 的 mask 是渲染出来的 alpha（约 1 px 抗锯齿），不是拿影子的 blur 去糊。
+    // 用 `blur` 算这条覆盖率会把节点边缘吃出一个 `blur` 宽的缺口（角上是一块四分之一圆的暗斑）。
+    let inside = step(0.5, coverage(q, half, corner, 0.0));
 
     var a = 0.0;
     if (kind < 0.5) {

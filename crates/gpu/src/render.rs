@@ -2999,7 +2999,9 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         let per_doc = if sw > 1e-6 { dw / sw } else { 1.0 };
         // 材质会画出框外多少：Figma 在顶点阶段按 `blurRadius` 外扩 quad，这里同理——`expand`
         // 是文档 px，换成设备像素后沿两条本地轴各撑开一圈，`c0..c3` 就是外扩后的四角。
-        let e = plan.expand.max(0.0) * per_doc;
+        // `expand` 是文档 px，`corner()` 吃的也是文档单位（矩阵自带缩放）；这里再乘一次 `per_doc`
+        // 会让外扩量随缩放一起放大，影子就随缩放往左上跑。
+        let e = plan.expand.max(0.0);
         let (tl, tr) = (corner(-e, -e), corner(sw + e, -e));
         let (br, bl) = (corner(sw + e, sh + e), corner(-e, sh + e));
         let values: [f32; 44] = [

@@ -576,6 +576,78 @@ mod shadow_item {
         program
     }
 
+    #[test]
+    fn probe_host_block_at_two_zooms() {
+        const PROBE: &str = r#"
+@fragment
+fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
+    let nu = normalize(host.c1.xy - host.c0.xy);
+    let nv = normalize(host.c3.xy - host.c0.xy);
+    let d = px - host.c0.xy;
+    let local = vec2(dot(d, nu), dot(d, nv)) - vec2(host.metrics.z * host.metrics.x);
+    let half = 0.5 * host.params.xy * host.metrics.y;
+    return vec4<f32>((host.c0.x + 200.0) / 400.0, (host.c0.y + 200.0) / 400.0, host.params.x / 400.0, 1.0);
+}
+"#;
+        let (doc, page) = backdrop();
+        let sample = |scale: f32| -> Option<[u8; 4]> {
+            let view = Viewport { origin: (0.0, 0.0), scale: f64::from(scale), width: (200.0 * scale) as u32, height: (100.0 * scale) as u32 };
+            let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &view);
+            let program = scene.material("test/probe.wgsl", PROBE);
+            scene.items.push(Item::Material(MaterialNode {
+                mat: [scale, 0.0, 0.0, scale, 50.0 * scale, 20.0 * scale],
+                size: [100.0, 60.0],
+                clip: figcraft_gpu::Clip::NONE,
+                program,
+                user: [0.0; 16],
+                expand: 40.0,
+                corners: [0.0; 4],
+            }));
+            let mut renderer = Renderer::new()?;
+            let frame = renderer.render(&scene).ok()?;
+            let w = view.width as usize;
+            Some(at(frame.as_slice(), (100.0 * scale) as usize, (50.0 * scale) as usize, w))
+        };
+        let one = sample(1.0);
+        let two = sample(2.0);
+        eprintln!("probe zoom1 {one:?} zoom2 {two:?}");
+    }
+    /// 同一份文档在 100% 与 200% 下，同一个**文档点**必须得到同一个颜色：材质的几何量（节点
+    /// 尺寸、偏移、模糊半径、圆角）都是文档单位，缩放只该改变每文档单位落到多少设备像素。
+    /// 这条是用来钉死「放得越大影子越往左上跑」那类单位错的。
+    #[test]
+    fn the_shadow_keeps_its_document_geometry_when_the_view_zooms() {
+        let (doc, page) = backdrop();
+        let sample = |scale: f32| -> Option<Vec<[u8; 4]>> {
+            let view = Viewport { origin: (0.0, 0.0), scale: f64::from(scale), width: (200.0 * scale) as u32, height: (100.0 * scale) as u32 };
+            let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &view);
+            let program = scene.material("test/shadow_zoom.wgsl", SHADOW);
+            scene.items.push(Item::Material(MaterialNode {
+                mat: [scale, 0.0, 0.0, scale, 50.0 * scale, 20.0 * scale],
+                size: [100.0, 60.0],
+                clip: figcraft_gpu::Clip::NONE,
+                program,
+                user: user(0.0, 10.0, 10.0, 10.0, 0.0, [0.0, 0.0, 0.0, 1.0], 1.0, 12.0),
+                expand: 40.0,
+                corners: [12.0; 4],
+            }));
+            let mut renderer = Renderer::new()?;
+            let frame = renderer.render(&scene).ok()?;
+            let w = view.width as usize;
+            let p = |x: f32, y: f32| at(frame.as_slice(), (x * scale) as usize, (y * scale) as usize, w);
+            Some(vec![p(150.0, 85.0), p(163.0, 92.0), p(175.0, 98.0), p(60.0, 30.0)])
+        };
+        let (Some(one), Some(two)) = (sample(1.0), sample(2.0)) else {
+            eprintln!("SKIP: no adapter");
+            return;
+        };
+        eprintln!("zoom 1 {one:?} zoom 2 {two:?}");
+        for (a, b) in one.iter().zip(&two) {
+            for (x, y) in a.iter().zip(b) {
+                assert!(x.abs_diff(*y) <= 8, "the shadow moved with the zoom: {a:?} vs {b:?}");
+            }
+        }
+    }
     /// 无模糊 + 不挖空：整块节点是纯色，节点外（哪怕在撑开的 quad 里）仍是底色。
     #[test]
     fn an_unblurred_shadow_fills_its_node_and_nothing_else() {
