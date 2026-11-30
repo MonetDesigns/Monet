@@ -343,8 +343,14 @@ fn the_migrated_noise_material_paints_its_node_only() {
     assert_eq!(outside, [255, 0, 0, 255], "the noise bled outside its node: {outside:?}");
 }
 
-/// 迁移后的噪声锚在**文档坐标**上（host 给 `meta.x` = 每文档单位多少设备像素），不是 uv、
-/// 也不是屏幕像素：同一个文档点在 100% 和 200% 下必须落到同一个噪声值。
+/// 迁移后的噪声锚在**文档坐标**上（host 给 `metrics.x` = 每文档单位多少设备像素），且相位以
+/// **节点中心**为原点。两条必须同时成立，否则拖动会游、缩放会变：
+///
+/// - 同一个文档点，换了缩放，取值不变；
+/// - 同一个**层内位置**，把节点挪到别处，取值不变（层内局部坐标相同 → 同一块噪声）。
+///
+/// 取样点特意不放在中心：中心点上 `px - 半尺寸` 和 `px - 中心` 恰好相等，会把「拿半尺寸当原点」
+/// 这种错掩盖过去。
 #[test]
 fn the_noise_pattern_is_anchored_in_document_space() {
     const NOISE: &str = include_str!("../../../assets/wgsl/noise.wgsl");
@@ -356,29 +362,47 @@ fn the_noise_pattern_is_anchored_in_document_space() {
     user[4] = 1.0;   // primary colour; its alpha is the amount the noise is mixed in with
     user[7] = 1.0;
 
-    let render_at = |scale: f32, width: u32, height: u32| -> Option<[u8; 4]> {
+    // 层内位置（文档单位，相对节点左上角）：都离边缘足够远，AA 碰不到。
+    const IN_NODE: [(f32, f32); 3] = [(17.0, 13.0), (63.0, 29.0), (88.0, 71.0)];
+    const SIZE: (f32, f32) = (100.0, 80.0);
+
+    // 节点左上角放在 `at`（文档坐标），`scale` 是缩放；返回三个层内取样点。
+    let render = |origin: (f32, f32), scale: f32| -> Option<[[u8; 4]; 3]> {
         let (doc, page) = backdrop();
-        let viewport = Viewport { origin: (0.0, 0.0), scale: f64::from(scale), width, height };
+        let viewport = Viewport { origin: (0.0, 0.0), scale: f64::from(scale), width: 460, height: 400 };
         let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport);
-        let mat = [scale, 0.0, 0.0, scale, 20.0 * scale, 20.0 * scale];
-        material_item_with_user(&mut scene, mat, [100.0, 60.0], NOISE, user);
+        let mat = [scale, 0.0, 0.0, scale, origin.0 * scale, origin.1 * scale];
+        material_item_with_user(&mut scene, mat, [SIZE.0, SIZE.1], NOISE, user);
         let mut renderer = Renderer::new()?;
-        let frame = renderer.render(&scene).expect("noise at this scale");
-        // 同一个文档点 (50, 50)：节点内，离边缘足够远，AA 碰不到。
-        let (x, y) = ((50.0 * scale) as usize, (50.0 * scale) as usize);
-        Some(at(frame.as_slice(), x, y, width as usize))
+        let frame = renderer.render(&scene).expect("noise at this placement");
+        let w = viewport.width as usize;
+        let mut out = [[0u8; 4]; 3];
+        for (i, (dx, dy)) in IN_NODE.iter().enumerate() {
+            let x = ((origin.0 + dx) * scale) as usize;
+            let y = ((origin.1 + dy) * scale) as usize;
+            out[i] = at(frame.as_slice(), x, y, w);
+        }
+        Some(out)
     };
 
-    let Some(one) = render_at(1.0, 200, 100) else {
+    let close = |a: [[u8; 4]; 3], b: [[u8; 4]; 3], why: &str| {
+        for i in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (i32::from(a[i][c]) - i32::from(b[i][c])).abs() <= 12,
+                    "{why} at probe {i}: {:?} vs {:?}",
+                    a[i],
+                    b[i]
+                );
+            }
+        }
+    };
+
+    let Some(one) = render((20.0, 20.0), 1.0) else {
         eprintln!("SKIP: no adapter");
         return;
     };
-    let two = render_at(2.0, 400, 200).expect("the same adapter renders twice");
-    eprintln!("100% {one:?} 200% {two:?}");
-    for c in 0..3 {
-        assert!(
-            (i32::from(one[c]) - i32::from(two[c])).abs() <= 12,
-            "the same document point changed with zoom ({one:?} vs {two:?})"
-        );
-    }
+    close(one, render((20.0, 20.0), 2.0).expect("same adapter"), "the pattern changed with zoom");
+    close(one, render((180.0, 120.0), 1.0).expect("same adapter"), "the pattern moved with the node");
 }
+

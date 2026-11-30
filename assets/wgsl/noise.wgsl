@@ -127,7 +127,10 @@ fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) 
     let back = textureSample(sceneTex, sceneSamp, px * host.params.zw);
 
     // 节点中心为原点、文档单位；Figma 的 noiseSize 是「每文档单位的频率」。
-    let p = (px - 0.5 * max(host.params.xy, vec2<f32>(1.0, 1.0))) * host.metrics.y;
+    // 中心必须从四角取（`c0`/`c2` 是对角）：`params.xy` 只是尺寸，`px - 半尺寸` 得到的是
+    // 「帧左上角 + 半尺寸」，图案相位会跟着节点在画面里的位置走——拖动时游、缩放时变形。
+    let center = 0.5 * (host.c0.xy + host.c2.xy);
+    let p = (px - center) * host.metrics.y;
     let q = p / ctl_size();
 
     let s = i32(round(ctl_seed()));
