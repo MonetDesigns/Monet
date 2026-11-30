@@ -193,8 +193,23 @@ pub fn pack_node_uniforms(binding: &WgslMaterialBinding, exports: &fx::EngineExp
 /// are not the material's inputs. A binding saved before a control existed falls back to that
 /// control's declared default, so an old document keeps rendering with sensible numbers.
 pub fn item_user_block(binding: &WgslMaterialBinding) -> [f32; 16] {
+    let mut specs: Vec<fx::ParamSpec> = params_for(&binding.path).into_iter().filter(|p| !p.host).collect();
+    // `params_for` hands back the registry's own order, which is the parser's map order — for
+    // `noise.wgsl` that is alphabetical (`color_a`, `color_b`, … `density`, `kind`, …), so a
+    // material reading `user0.x` as "kind" would get "color_a". The contract is *declaration*
+    // order, so sort by where each `@fx param` line sits in the file. A material whose source
+    // cannot be read keeps the registry order.
+    if let Ok(source) = std::fs::read_to_string(&binding.path) {
+        let at = |spec: &fx::ParamSpec| {
+            source
+                .find(&format!("@fx param {}", spec.field))
+                .or_else(|| source.find(&spec.field))
+                .unwrap_or(usize::MAX)
+        };
+        specs.sort_by_key(at);
+    }
     let mut out = [0.0f32; 16];
-    for (i, spec) in params_for(&binding.path).into_iter().filter(|p| !p.host).take(16).enumerate() {
+    for (i, spec) in specs.into_iter().take(16).enumerate() {
         out[i] = binding.params.get(&spec.field).copied().unwrap_or(spec.default) as f32;
     }
     out
@@ -296,6 +311,31 @@ pub fn scan_dir(dir: &Path) -> Vec<WgslFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_user_block_follows_declaration_order_not_the_registry_order() {
+        // 三个控件的声明顺序（size, density, alpha）与字典序（alpha, density, size）不同，也和
+        // `params_for` 交回的注册表顺序不同：槽位必须按声明来，否则材质读到的全是别人的值。
+        const ORDERED: &str = r#"
+// @fx id ordered
+// @fx param u.size float 1 400 1 40 "Size"
+// @fx param u.density float 0 100 1 50 "Density"
+// @fx param u.alpha float 0 1 0.01 1 "Alpha"
+@fragment
+fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, px);
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("figcraft_wgsl_order_{}.wgsl", std::process::id()));
+        std::fs::write(&tmp, ORDERED).unwrap();
+        let mut b = binding_for(&tmp.to_string_lossy());
+        b.params.insert("u.size".into(), 120.0);
+        b.params.insert("u.density".into(), 25.0);
+        b.params.insert("u.alpha".into(), 0.75);
+        let block = item_user_block(&b);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(&block[..3], &[120.0, 25.0, 0.75], "slots follow the @fx param lines");
+    }
 
     #[test]
     fn item_user_block_follows_declaration_order_and_skips_hosts() {
