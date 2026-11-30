@@ -544,21 +544,22 @@ mod shadow_item {
     use super::*;
 
     pub(super) const SHADOW: &str = include_str!("../../../assets/wgsl/shadow.wgsl");
+    pub(super) const INNER_SHADOW: &str = include_str!("../../../assets/wgsl/inner_shadow.wgsl");
 
-    /// user 槽按 `@fx param` 的声明顺序：kind dx dy blur spare spread r g b a knockout radius。
-    pub(super) fn user(kind: f32, dx: f32, dy: f32, blur: f32, spread: f32, rgba: [f32; 4], knockout: f32, radius: f32) -> [f32; 16] {
+    /// user 槽按 `@fx param` 的声明顺序：dx dy blur spread r g b a knockout。
+    /// `kind` 已拆成两份材质（`shadow.wgsl` / `inner_shadow.wgsl`），槽位整体前移了一位；
+    /// 这里仍收 `kind` 只是让调用点读得懂，不再装进槽里。内阴影没有 knockout，那个槽它不读。
+    pub(super) fn user(_kind: f32, dx: f32, dy: f32, blur: f32, spread: f32, rgba: [f32; 4], knockout: f32, _radius: f32) -> [f32; 16] {
         let mut u = [0.0; 16];
-        u[0] = kind;
-        u[1] = dx;
-        u[2] = dy;
-        u[3] = blur;
-        u[4] = spread;
-        u[5] = rgba[0];
-        u[6] = rgba[1];
-        u[7] = rgba[2];
-        u[8] = rgba[3];
-        u[9] = knockout;
-        u[10] = radius;
+        u[0] = dx;
+        u[1] = dy;
+        u[2] = blur;
+        u[3] = spread;
+        u[4] = rgba[0];
+        u[5] = rgba[1];
+        u[6] = rgba[2];
+        u[7] = rgba[3];
+        u[8] = knockout;
         u
     }
 
@@ -668,6 +669,42 @@ fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) 
         assert!(inside[0] < 24, "the node is not covered: {inside:?}");
         assert_eq!(outside, [255, 0, 0, 255], "an unblurred shadow must not reach past the node: {outside:?}");
         assert_eq!(left, [255, 0, 0, 255], "the expanded quad must be transparent where there is no shadow: {left:?}");
+    }
+
+    fn push_inner(scene: &mut Scene, user: [f32; 16]) -> u32 {
+        let program = scene.material("test/inner_shadow.wgsl", INNER_SHADOW);
+        scene.items.push(Item::Material(MaterialNode {
+            mat: [1.0, 0.0, 0.0, 1.0, 50.0, 20.0],
+            size: [100.0, 60.0],
+            clip: figcraft_gpu::Clip::NONE,
+            program,
+            user,
+            expand: 0.0,
+            corners: [0.0; 4],
+        }));
+        program
+    }
+
+    /// 内阴影（拆出来的第二份材质）：只有节点内部靠边的一圈变暗，节点中心与节点外都是原样。
+    #[test]
+    fn an_inner_shadow_paints_only_inside_the_node() {
+        let (doc, page) = backdrop();
+        let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+        push_inner(&mut scene, user(1.0, 0.0, 0.0, 8.0, 0.0, [0.0, 0.0, 0.0, 1.0], 0.0, 0.0));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let Some(mut renderer) = Renderer::new() else {
+            eprintln!("SKIP: no adapter");
+            return;
+        };
+        let frame = renderer.render(&scene).expect("inner shadow item");
+        let w = viewport().width as usize;
+        let edge = at(frame.as_slice(), 100, 21, w); // 上边缘里侧 1px
+        let center = at(frame.as_slice(), 100, 50, w);
+        let outside = at(frame.as_slice(), 100, 90, w);
+        eprintln!("edge {edge:?} center {center:?} outside {outside:?}");
+        assert!(edge[0] < 200, "an inner shadow must darken the inside of the edge: {edge:?}");
+        assert_eq!(center, [255, 0, 0, 255], "an inner shadow must not reach the middle: {center:?}");
+        assert_eq!(outside, [255, 0, 0, 255], "an inner shadow must stay inside the node: {outside:?}");
     }
 
     /// 有偏移 + 有模糊 + 挖空：节点右下角外面那一圈要变暗（影子），节点里面被挖空保持底色。
@@ -807,3 +844,4 @@ fn the_migrated_background_blur_material_reads_the_mip_chain_inside_its_node() {
     assert_eq!(far, far_before, "the material painted outside its node");
     assert_eq!(corner, corner_before, "the material painted outside the rounded corner");
 }
+

@@ -1,4 +1,4 @@
-// FigCraft — 投影 / 内阴影（item 契约材质）。
+// FigCraft — 外阴影 / 投影（item 契约材质）。内阴影是另一份：`inner_shadow.wgsl`。
 //
 // 对照 Figma 画布引擎 126.12.8 `compiled_wasm.wasm` 里的三段 shader，逐函数搬：
 //
@@ -24,7 +24,6 @@
 // @fx stage layer
 // @fx expand u.blur u.spread u.dx u.dy
 // NOTE: @fx param 的 token 之间只能有一个空格（parse_param 先 splitn 再过滤空串）。
-// @fx param u.kind float 0 1 1 0 "Kind (0 drop 1 inner)"
 // @fx param u.dx float -500 500 1 0 "Offset X"
 // @fx param u.dy float -500 500 1 0 "Offset Y"
 // @fx param u.blur float 0 200 1 8 "Blur"
@@ -171,13 +170,15 @@ fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) 
     let p = local * host.metrics.y; // 文档 px，自节点左上角
 
     let half = 0.5 * host.params.xy * host.metrics.y; // 节点半尺寸（文档 px）
-    let kind = host.user0.x;
-    let offset = vec2(host.user0.y, host.user0.z);
-    let blur = max(host.user0.w, 0.0);
-    let spread = host.user1.x;
-    let rgb = vec3(host.user1.y, host.user1.z, host.user1.w);
-    let alpha = host.user2.x;
-    let knockout = clamp(host.user2.y, 0.0, 1.0);
+    // 控件槽位（删掉 u.kind 后整体前移一位）：user0 = dx, dy, blur, spread；
+    // user1 = r, g, b, a；user2 = knockout。
+    let kind = 0.0; // 这一份只做外阴影，内阴影是 inner_shadow.wgsl
+    let offset = vec2(host.user0.x, host.user0.y);
+    let blur = max(host.user0.z, 0.0);
+    let spread = host.user0.w;
+    let rgb = vec3(host.user1.x, host.user1.y, host.user1.z);
+    let alpha = host.user1.w;
+    let knockout = clamp(host.user2.x, 0.0, 1.0);
     // q：0 = 节点中心。
     let q = p - half;
     let radius = max(corner_at(q), 0.0);
