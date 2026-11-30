@@ -806,7 +806,8 @@ fn a_radial_gradient_layer_blur_matches_the_cpu() {
 
     let scene = doc_scene::build(&doc, page, &viewport());
     assert!(scene.is_supported(), "a radial gradient layer blur must stay on the GPU path: {:?}", scene.unsupported_features());
-    assert_eq!(scene.items.iter().filter(|item| matches!(item, figcraft_gpu::scene::Item::Blur(_))).count(), 1);
+    assert_eq!(scene.blur_count(), 1);
+    assert!(scene.items.iter().any(|item| matches!(item, figcraft_gpu::scene::Item::MaterialContent { .. })));
 
     let cpu = cpu_pixels(&doc, page);
     let Some(gpu) = gpu_pixels(&doc, page) else {

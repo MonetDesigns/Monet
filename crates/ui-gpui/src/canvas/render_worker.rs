@@ -1987,8 +1987,13 @@ fn material_source(path: &str) -> Option<String> {
 #[cfg(feature = "gpu")]
 fn item_material_source(path: &str) -> Option<String> {
     let p = std::path::Path::new(path);
-    if p.file_name() == Some(std::ffi::OsStr::new("glass.wgsl")) {
-        let item = p.with_file_name("glass_item.wgsl");
+    let item_name = match p.file_name()? {
+        name if name == "glass.wgsl" => Some("glass_item.wgsl"),
+        name if name == "layer_blur.wgsl" => Some("layer_blur_item.wgsl"),
+        _ => None,
+    };
+    if let Some(name) = item_name {
+        let item = p.with_file_name(name);
         if item.is_file() {
             if let Some(source) = material_source(&item.to_string_lossy()) {
                 return Some(source);

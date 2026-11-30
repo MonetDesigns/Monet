@@ -523,6 +523,9 @@ pub struct MaterialProgram {
     /// 源码里是否读了 `sceneMips`。只有这种材质才需要每帧建一条 backdrop mip 链；
     /// 其余材质仍拿一张平的拷贝，不为一句话付整条链的代价。
     pub wants_mips: bool,
+    /// 源码里是否读了 `contentMips`。这种材质读的是节点自己的内容层（Isolated），
+    /// host 会先把它渲进离屏 target，再把这张图的 mip 链绑到 binding 3。
+    pub wants_content: bool,
 }
 
 /// One thing to draw, in painter's order: an SDF shape, a tessellated path, a shadow, a layer blur,
@@ -541,6 +544,10 @@ pub enum Item {
     Group(GroupNode),
     Mask(MaskNode),
     Material(MaterialNode),
+    /// A material whose shader reads the node's **own** rendered content (its fill, children and
+    /// stroke) instead of the frame under it. The content is drawn into an offscreen layer first;
+    /// the material then samples that layer with a mip chain. This is the Isolated channel.
+    MaterialContent { material: MaterialNode, content: Box<GroupNode> },
 }
 
 impl Item {
@@ -570,6 +577,7 @@ impl Item {
             }
             Item::Mask(mask) => union_optional(items_bounds(&mask.content), items_bounds(&mask.mask)),
             Item::Material(material) => clipped(mapped_box(material.mat, material.size), material.clip),
+            Item::MaterialContent { material, .. } => clipped(mapped_box(material.mat, material.size), material.clip),
         }
     }
 }
@@ -667,6 +675,16 @@ fn shifted(item: &Item, dx: f32, dy: f32) -> Item {
             m.mat[5] -= dy;
             m.clip = clip(m.clip);
             Item::Material(m)
+        }
+        Item::MaterialContent { material, content } => {
+            let mut material = material.clone();
+            material.mat[4] -= dx;
+            material.mat[5] -= dy;
+            material.clip = clip(material.clip);
+            let mut content = content.clone();
+            content.bounds = [content.bounds[0] - dx, content.bounds[1] - dy, content.bounds[2], content.bounds[3]];
+            content.items = content.items.iter().map(|i| shifted(i, dx, dy)).collect();
+            Item::MaterialContent { material, content }
         }
     }
 }
@@ -904,6 +922,7 @@ fn count_items(items: &[Item], pred: &dyn Fn(&Item) -> bool) -> usize {
         }
         match item {
             Item::Group(group) => count += count_items(&group.items, pred),
+            Item::MaterialContent { content, .. } => count += count_items(&content.items, pred),
             Item::Mask(mask) => {
                 count += count_items(&mask.content, pred);
                 count += count_items(&mask.mask, pred);
@@ -992,7 +1011,12 @@ impl Scene {
             return i as u32;
         }
         let source: String = source.into();
-        self.materials.push(MaterialProgram { key, wants_mips: source.contains("sceneMips"), source });
+        self.materials.push(MaterialProgram {
+            key,
+            wants_mips: source.contains("sceneMips"),
+            wants_content: source.contains("contentTex"),
+            source,
+        });
         (self.materials.len() - 1) as u32
     }
 
@@ -1324,7 +1348,14 @@ impl Scene {
         self.push_item(Item::Material(material));
     }
 
-    /// The nodes this frame drew a material item for, in paint order.
+    /// A material over the node's **own content**: the content items are rendered into an
+    /// offscreen layer first, then the material samples that layer instead of the backdrop.
+    pub fn push_material_content(&mut self, material: MaterialNode, content: GroupNode) {
+        self.push_item(Item::MaterialContent { material, content: Box::new(content) });
+    }
+
+    /// The nodes this frame drew an **external** material item for, in paint order. A built-in
+    /// isolated layer blur is not reported here; it is not a node binding the front end serves.
     pub fn material_nodes(&self) -> Vec<NodeId> {
         self.items
             .iter()
@@ -1371,11 +1402,35 @@ impl Scene {
 
     /// How many layer blurs the frame carries.
     pub fn blur_count(&self) -> usize {
-        count_items(&self.items, &|item| matches!(item, Item::Blur(_) | Item::ProgressiveBlur(_)))
+        let old = count_items(&self.items, &|item| matches!(item, Item::Blur(_) | Item::ProgressiveBlur(_)));
+        // A migrated layer blur is an isolated material now; keep counting it as a blur so reports
+        // and tests that ask "how many layer blurs did this frame paint" do not go blind.
+        let materials = &self.materials;
+        old + count_items(&self.items, &|item| match item {
+            Item::MaterialContent { material, .. } => materials
+                .get(material.program as usize)
+                .is_some_and(|program| program.source.contains("@fx id layer_blur")),
+            _ => false,
+        })
     }
 
     pub fn progressive_blur_count(&self) -> usize {
         count_items(&self.items, &|item| matches!(item, Item::ProgressiveBlur(_)))
+    }
+
+    /// How far past its node an isolated content material can paint, in device pixels. A tile crop
+    /// must carry at least this much bleed or the content blur reads transparent beyond the crop.
+    pub fn material_content_reach(&self) -> f32 {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::MaterialContent { material, .. } => {
+                    let per_doc = (material.mat[0] * material.mat[0] + material.mat[1] * material.mat[1]).sqrt();
+                    Some(material.expand.max(0.0) * per_doc)
+                }
+                _ => None,
+            })
+            .fold(0.0, f32::max)
     }
 
     pub fn backdrop_count(&self) -> usize {
@@ -1416,6 +1471,7 @@ impl Scene {
         fn nested(items: &[Item]) -> bool {
             items.iter().any(|item| match item {
                 Item::Group(group) => any(&group.items) || nested(&group.items),
+                Item::MaterialContent { content, .. } => any(&content.items) || nested(&content.items),
                 Item::Mask(mask) => nested(&mask.content) || nested(&mask.mask),
                 _ => false,
             })
@@ -1465,6 +1521,7 @@ impl Scene {
                 }
                 match item {
                     Item::Group(group) => walk(&group.items, worst),
+                    Item::MaterialContent { content, .. } => walk(&content.items, worst),
                     Item::Mask(mask) => {
                         walk(&mask.content, worst);
                         walk(&mask.mask, worst);

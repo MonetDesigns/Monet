@@ -256,15 +256,16 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             }
         }
 
-        // `noise.wgsl` / `grid.wgsl` / `shadow.wgsl` / `background_blur.wgsl` / `glass_item.wgsl`
-        // 已迁到 item 契约：它们**不能**再自带 binding（host 给 sceneTex / sceneSamp / host /
-        // sceneMips 四样），控件走 `host.user0..user3`。它们单独是解析不了的——`host` 来自 host
-        // 的前导——所以这里查的是形状，不是反射结果。
-        for name in ["noise.wgsl", "grid.wgsl", "shadow.wgsl", "background_blur.wgsl", "glass_item.wgsl"] {
+        // `noise.wgsl` / `grid.wgsl` / `shadow.wgsl` / `background_blur.wgsl` / `glass_item.wgsl` /
+        // `layer_blur_item.wgsl` 已迁到 item 契约：它们**不能**再自带 binding（host 给 sceneTex /
+        // sceneSamp / host / sceneMips-or-contentMips 四样），控件走 `host.user0..user3`。它们单独
+        // 是解析不了的——`host` 来自 host 的前导——所以这里查的是形状，不是反射结果。
+        for name in ["noise.wgsl", "grid.wgsl", "shadow.wgsl", "background_blur.wgsl", "glass_item.wgsl", "layer_blur_item.wgsl"] {
             let src = std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!src.contains("@group("), "{name} still declares its own bindings");
             assert!(src.contains("fn fs("), "{name}: the item material supplies a fragment entry");
-            assert!(src.contains("host.user0"), "{name} reads its controls from the host block");
+            // Layer blur's radius is consumed by the host's tent pass, not by the fragment shader.
+            assert!(src.contains("host.user0") || name == "layer_blur_item.wgsl", "{name} reads its controls from the host block");
         }
     }
 }

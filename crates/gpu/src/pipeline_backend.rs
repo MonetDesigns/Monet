@@ -115,6 +115,10 @@ impl GpuBackend {
             return Err(PipelineError::Unsupported(format!("tiled-effect: {reason}")));
         }
         let mut stats = RenderStats { build: full_build, tiles_total: plan.tiles.len() as u32, ..RenderStats::default() };
+        // An isolated layer blur blurs a content crop; a crop only as wide as the configured bleed
+        // would fade to transparent inside the blur's own reach at a tile edge. Give every crop the
+        // extra margin its strongest content material needs.
+        let content_reach = full.material_content_reach().ceil() as u32;
         let mut image = vec![0u8; (plan.width as usize) * (plan.height as usize) * 4];
         let mut tiles = Vec::with_capacity(plan.tiles.len());
 
@@ -126,7 +130,7 @@ impl GpuBackend {
             if rect.width == 0 || rect.height == 0 {
                 continue;
             }
-            let bleed = plan.bleed;
+            let bleed = plan.bleed.saturating_add(content_reach);
             let ex0 = rect.x.saturating_sub(bleed);
             let ey0 = rect.y.saturating_sub(bleed);
             let ex1 = (rect.x + rect.width + bleed).min(plan.width);
