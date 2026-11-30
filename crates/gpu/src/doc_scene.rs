@@ -1598,6 +1598,18 @@ fn paint_of(fill: &DocPaint, scene: &mut Scene, name: &str, index: usize) -> Opt
     }
 }
 
+/// A vector mask paints the subtree outline, not the node's own fills. That is only equivalent to
+/// an alpha mask for one simple, fully opaque filled shape; a frame with children, a stroke-only
+/// path, text or a translucent paint needs the CPU's outline rasteriser.
+fn vector_mask_is_one_opaque_shape(node: &Node) -> bool {
+    node.children.is_empty()
+        && node.opacity >= 0.999
+        && matches!(node.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Vector { .. })
+        && !node.has_visible_stroke()
+        && node.fills.iter().filter(|paint| paint.visible).count() == 1
+        && node.fills.iter().find(|paint| paint.visible).and_then(|paint| paint.solid_color()).is_some_and(|color| color.a >= 0.999)
+}
+
 /// Walk a sibling list in the document's paint order, folding `is_mask` nodes and the run that
 /// follows them into mask layers. `runs` comes from [`Document::paint_runs`], so a reverse-z
 /// auto-layout frame paints its first child last, exactly like the CPU.
@@ -1627,9 +1639,10 @@ fn walk_list(
             }
             continue;
         }
-        if node.mask_type == figcraft_doc::MaskType::Vector {
-            // A vector mask paints the subtree outline white; this build draws the mask's own
-            // content instead, which is not the same for strokes and open paths.
+        let vector = node.mask_type == figcraft_doc::MaskType::Vector;
+        if vector && !vector_mask_is_one_opaque_shape(node) {
+            // A vector mask paints the subtree outline; only a single opaque filled primitive has
+            // the same coverage as its fill. Everything else still needs the CPU's outline pass.
             scene.unsupported("mask-vector", format!("`{}` is a vector mask", node.name));
             continue;
         }
@@ -1676,7 +1689,10 @@ fn walk_list(
                 figcraft_doc::MaskType::Luminance => crate::scene::MaskKind::Luminance,
                 _ => crate::scene::MaskKind::Alpha,
             };
-            scene.push_mask(crate::scene::MaskNode { content: content.items, mask: mask_scene.items, kind, aa: crate::scene::MaskAa::Aaa });
+            // A vector mask's edge is a shape edge, not an alpha ramp: snap it at 0.5. Alpha and
+            // luminance masks keep their rendered fractional coverage.
+            let aa = if vector { crate::scene::MaskAa::Binary } else { crate::scene::MaskAa::Aaa };
+            scene.push_mask(crate::scene::MaskNode { content: content.items, mask: mask_scene.items, kind, aa });
         } else {
             scene.absorb_unsupported(mask_scene.unsupported_features());
             scene.absorb_unsupported(content.unsupported_features());
@@ -2301,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vector_mask_falls_back() {
+    fn a_filled_vector_mask_becomes_a_binary_mask() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let mask = doc.create(page, NodeKind::Rectangle, "Mask", 20.0, 20.0, 60.0, 40.0).expect("mask");
@@ -2312,7 +2328,26 @@ mod tests {
             n.fills = vec![DocPaint::solid(Color::new(1.0, 1.0, 1.0, 1.0))];
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported(), "a vector mask paints its outline, not its content");
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let crate::scene::Item::Mask(mask) = scene.items.first().expect("one item") else {
+            panic!("the run is a masked item");
+        };
+        assert_eq!(mask.aa, crate::scene::MaskAa::Binary, "a vector mask's edge is a shape edge");
+    }
+
+    #[test]
+    fn a_vector_mask_with_children_falls_back() {
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let mask = doc.create(page, NodeKind::Frame, "Mask", 20.0, 20.0, 60.0, 40.0).expect("mask");
+        let _child = doc.create(mask, NodeKind::Rectangle, "Child", 0.0, 0.0, 20.0, 20.0).expect("child");
+        let _content = doc.create(page, NodeKind::Rectangle, "Content", 0.0, 0.0, 150.0, 100.0).expect("content");
+        if let Ok(n) = doc.get_mut(mask) {
+            n.is_mask = true;
+            n.mask_type = figcraft_doc::MaskType::Vector;
+        }
+        let scene = build(&doc, page, &view());
+        assert!(!scene.is_supported(), "a vector mask's outline is not its child fills");
         assert!(scene.unsupported_features().iter().any(|u| u.feature == "mask-vector"));
     }
 

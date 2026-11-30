@@ -41,6 +41,23 @@ fn adapter_matches_the_raw_renderer_and_reports_stats() {
 }
 
 #[test]
+fn the_canvas_shared_backend_matches_the_owned_backend() {
+    let doc = doc();
+    let page = doc.pages[0];
+    let request = RenderRequest::canvas(doc.clone(), page, ViewSpec::new((0.0, 0.0), 2.0, 240, 160));
+    let Some(mut backend) = GpuBackend::shared() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let out = backend.render(&request).expect("the shared canvas backend draws the page");
+    let viewport = Viewport { origin: (0.0, 0.0), scale: 2.0, width: 240, height: 160 };
+    let scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport);
+    let mut renderer = figcraft_gpu::render::Renderer::new().expect("the same adapter is available");
+    let raw = renderer.render(&scene).expect("the raw renderer draws the page");
+    assert_eq!(out.image.data, raw, "sharing the process renderer must not change a pixel");
+}
+
+#[test]
 fn a_tiled_request_returns_the_same_image_and_each_tile() {
     let doc = doc();
     let page = doc.pages[0];

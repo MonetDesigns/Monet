@@ -2060,18 +2060,31 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     if page_has_unserved_material(job) {
         return None;
     }
-    let t0 = std::time::Instant::now();
-    // 偏好（`prefs.render_backend`，默认 auto）与场景支持度都在 `render_if_gpu` 里判：
-    // 不支持就返回 `None`，这里整帧让回 CPU，不做「一半 GPU 一半 CPU」。
-    let viewport = figcraft_gpu::Viewport::from_view(view);
-    let materials = served_materials(&job.doc, job.page);
-    let scene = figcraft_gpu::doc_scene::build_with(&job.doc, job.page, &viewport, &materials);
-    // 拒绝了就要说为什么：这一帧会整帧让回 CPU，日志里只看到「栅格」的时候，原因在这里。
-    if !scene.is_supported() && render_log() {
-        eprintln!("[render] {}x{} gpu declined unsupported={:?}", view.width, view.height, scene.unsupported_features());
+    if !figcraft_gpu::prefs::effective().is_gpu() {
+        return None;
     }
+    let t0 = std::time::Instant::now();
+    // This is the backend-neutral entry, not a second scene builder: the canvas and the export /
+    // preview paths now agree on `RenderRequest` and on the backend's own Unsupported boundary.
+    let request = figcraft_pipeline::RenderRequest::canvas(
+        job.doc.clone(),
+        job.page,
+        figcraft_pipeline::ViewSpec::new(view.origin, view.scale, view.width, view.height),
+    );
+    let materials = served_materials(&job.doc, job.page);
+    let mut backend = figcraft_gpu::pipeline_backend::GpuBackend::shared()?;
+    let output = match backend.render_with_materials(&request, &materials) {
+        Ok(output) => output,
+        Err(error) => {
+            // 拒绝了就要说为什么：这一帧会整帧让回 CPU，日志里只看到「栅格」的时候，原因在这里。
+            if render_log() {
+                eprintln!("[render] {}x{} gpu backend declined: {error:?}", view.width, view.height);
+            }
+            return None;
+        }
+    };
     // 回读的正是**预乘** RGBA（和 tiny-skia 的 Pixmap 同一种排布）。
-    let mut data = figcraft_gpu::render::render_if_gpu(&scene)?;
+    let mut data = output.image.data;
     if data.len() != (view.width as usize) * (view.height as usize) * 4 {
         return None;
     }
@@ -2079,7 +2092,10 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     let image = wrap_bgra(view.width, view.height, data);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if render_log() {
-        eprintln!("[render] {}x{} {ms:.1}ms gpu shapes={} meshes={}", view.width, view.height, scene.shapes().count(), scene.mesh_count());
+        eprintln!(
+            "[render] {}x{} {ms:.1}ms gpu backend build={:?} render={:?}",
+            view.width, view.height, output.stats.build, output.stats.render
+        );
     }
     Some(Done {
         doc: job.doc.clone(),

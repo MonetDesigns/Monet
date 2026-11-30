@@ -265,6 +265,75 @@ fn a_gradient_on_a_vector_path_matches_the_cpu() {
 }
 
 #[test]
+fn a_gradient_path_and_gradient_stroke_survive_tiling_and_four_x() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let network = VectorNetwork::from_points(
+        &[Point::new(8.0, 6.0), Point::new(150.0, 24.0), Point::new(58.0, 122.0)],
+        true,
+    );
+    let path = doc.create(page, NodeKind::Vector { network }, "Gradient path", 20.0, 20.0, 170.0, 140.0).expect("vector");
+    if let Ok(n) = doc.get_mut(path) {
+        n.fills = vec![Paint::gradient(Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::new(0.1, 0.55, 0.2, 1.0) },
+                figcraft_color::ColorStop { position: 0.55, color: Color::new(0.95, 0.75, 0.1, 1.0) },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(0.75, 0.1, 0.35, 1.0) },
+            ],
+            from: (0.0, 0.0),
+            to: (1.0, 1.0),
+            width: (0.0, 1.0),
+        })];
+    }
+    let stroke = rect(&mut doc, page, "Gradient stroke", 145.0, 25.0, 30.0, 80.0, 10.0, Paint::solid(Color::new(0.0, 0.0, 0.0, 0.0)));
+    if let Ok(n) = doc.get_mut(stroke) {
+        n.fills.clear();
+        n.strokes = vec![Paint::gradient(Gradient {
+            kind: GradientKind::Linear,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::new(0.15, 0.65, 0.25, 1.0) },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(0.85, 0.15, 0.55, 1.0) },
+            ],
+            from: (0.0, 0.0),
+            to: (0.0, 1.0),
+            width: (1.0, 0.0),
+        })];
+        n.stroke.weight = 7.0;
+        n.stroke.join = StrokeJoin::Round;
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+    assert_eq!(scene.mesh_count(), 2, "the filled path and the stroked rect are both meshes");
+
+    let mut renderer = figcraft_gpu::render::Renderer::new().expect("an adapter");
+    let whole = renderer.render(&scene).expect("the untiled frame");
+    let tiled = renderer.render_document_tiled(&doc, page, &viewport(), 64).expect("the 1× tiled frame");
+    assert_eq!(tiled, whole, "a gradient path/stroke must not seam at tile edges");
+
+    // 4×: 200 document units become 800 device pixels, so the SDF/mesh edge and the gradient
+    // handles both have to follow the scale, and the tile crop still has to land on integer pixels.
+    let view = View { origin: (0.0, 0.0), scale: 4.0, width: 800, height: 800 };
+    let viewport4 = Viewport { origin: (0.0, 0.0), scale: 4.0, width: 800, height: 800 };
+    let scene4 = doc_scene::build(&doc, page, &viewport4);
+    assert!(scene4.is_supported(), "{:?}", scene4.unsupported_features());
+    let whole4 = renderer.render(&scene4).expect("the 4× frame");
+    let tiled4 = renderer.render_document_tiled(&doc, page, &viewport4, 256).expect("the 4× tiled frame");
+    assert_eq!(tiled4, whole4, "4× gradient path/stroke must not seam at tile edges");
+
+    let cpu4 = cpu_pixels_in(&doc, page, &view);
+    let Some(gpu4) = gpu_pixels_in(&doc, page, &viewport4) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let report = compare(&cpu4, &gpu4, Tolerance::EDGE).expect("comparable 4× buffers");
+    assert!(report.passes(Tolerance::EDGE), "{}", report.summary());
+}
+
+
+#[test]
 fn ellipses_polygons_and_stars_match_the_cpu() {
     let mut doc = Document::default();
     let page = doc.pages[0];
@@ -1650,6 +1719,35 @@ fn an_alpha_mask_matches_the_cpu() {
     let (cpu_out, gpu_out) = (pixel(&cpu, SIZE as usize, 10, 10).expect("in bounds"), pixel(&gpu, SIZE as usize, 10, 10).expect("in bounds"));
     assert_eq!(cpu_out[3], 0, "the CPU clipped the content outside the mask");
     assert_eq!(gpu_out[3], 0, "the GPU clipped the content outside the mask");
+}
+
+#[test]
+fn a_binary_mask_snaps_fractional_coverage() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let mask = rect(&mut doc, page, "Mask", 20.0, 20.0, 160.0, 160.0, 0.0, Paint::solid(Color::new(1.0, 1.0, 1.0, 0.6)));
+    rect(&mut doc, page, "Content", 0.0, 0.0, 200.0, 200.0, 0.0, Paint::solid(Color::new(0.1, 0.5, 0.9, 0.8)));
+    if let Ok(n) = doc.get_mut(mask) {
+        n.is_mask = true;
+    }
+    let aaa = doc_scene::build(&doc, page, &viewport());
+    assert!(aaa.is_supported(), "{:?}", aaa.unsupported_features());
+    let mut binary = aaa.clone();
+    let figcraft_gpu::scene::Item::Mask(mask) = &mut binary.items[0] else {
+        panic!("the run is a masked item");
+    };
+    mask.aa = figcraft_gpu::scene::MaskAa::Binary;
+    binary.rebuild_paint_tree();
+
+    let mut renderer = figcraft_gpu::render::Renderer::new().expect("an adapter");
+    let aaa_px = renderer.render(&aaa).expect("the AAA mask");
+    let binary_px = renderer.render(&binary).expect("the binary mask");
+    let alpha = |pixels: &[u8]| pixels[(100 * SIZE as usize + 100) * 4 + 3];
+    // Content alpha 0.8 × mask 0.6 = 122 for AAA; a binary mask snaps the mask coverage to 1,
+    // leaving the content's own 204.
+    assert!(alpha(&aaa_px).abs_diff(122) <= 4, "AAA must keep the fractional mask: {}", alpha(&aaa_px));
+    assert!(alpha(&binary_px).abs_diff(204) <= 4, "Binary must snap the mask at 0.5: {}", alpha(&binary_px));
 }
 
 #[test]

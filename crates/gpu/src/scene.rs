@@ -802,6 +802,10 @@ pub struct ZKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintNode {
     pub z: ZKey,
+    /// The enclosing composite/mask pass, if any. The tree is still the authority; this is the
+    /// flattened back-pointer that lets cache and diagnostics walk provenance without re-searching
+    /// nested `children` vectors. Root nodes have `None`.
+    pub parent: Option<ZKey>,
     /// The document node that produced this draw/pass, when the front end recorded it. Hand-built
     /// test scenes may leave it `None`; `doc_scene` fills it so a pass can be traced back to the
     /// left-panel layer that owns it.
@@ -847,7 +851,7 @@ impl PaintTreeBuilder {
         ZKey { order, depth, child: u16::try_from(child).unwrap_or(u16::MAX) }
     }
 
-    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16) -> Vec<PaintNode> {
+    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16, parent: Option<ZKey>) -> Vec<PaintNode> {
         items
             .iter()
             .enumerate()
@@ -857,15 +861,15 @@ impl PaintTreeBuilder {
                 let child_depth = depth.saturating_add(1);
                 match item {
                     Item::Group(group) => {
-                        let children = self.build(&group.items, &[], child_depth);
-                        PaintNode { z, source, kind: PaintKind::Composite(CompositePlan { opacity: group.opacity, blend: group.blend, children }) }
+                        let children = self.build(&group.items, &[], child_depth, Some(z));
+                        PaintNode { z, parent, source, kind: PaintKind::Composite(CompositePlan { opacity: group.opacity, blend: group.blend, children }) }
                     }
                     Item::Mask(mask) => {
-                        let content = self.build(&mask.content, &[], child_depth);
-                        let mask_items = self.build(&mask.mask, &[], child_depth);
-                        PaintNode { z, source, kind: PaintKind::Mask(MaskPlan { kind: mask.kind, aa: mask.aa, content, mask: mask_items }) }
+                        let content = self.build(&mask.content, &[], child_depth, Some(z));
+                        let mask_items = self.build(&mask.mask, &[], child_depth, Some(z));
+                        PaintNode { z, parent, source, kind: PaintKind::Mask(MaskPlan { kind: mask.kind, aa: mask.aa, content, mask: mask_items }) }
                     }
-                    draw => PaintNode { z, source, kind: PaintKind::Draw(draw.clone()) },
+                    draw => PaintNode { z, parent, source, kind: PaintKind::Draw(draw.clone()) },
                 }
             })
             .collect()
@@ -1024,7 +1028,7 @@ impl Scene {
     /// sorting happens here.
     pub fn rebuild_paint_tree(&mut self) {
         let mut builder = PaintTreeBuilder::default();
-        self.root = builder.build(&self.items, &self.item_nodes, 0);
+        self.root = builder.build(&self.items, &self.item_nodes, 0, None);
     }
 
     /// A view of this scene cropped to `width` × `height` at `(x, y)` in device pixels, with that
@@ -1779,6 +1783,13 @@ mod tests {
         let PaintKind::Mask(mask_node) = &group_node.children[1].kind else { panic!("the group's second child is the mask") };
         assert_eq!(mask_node.kind, MaskKind::Alpha);
         assert_eq!(group_node.children[1].z.order, 3, "the mask sits inside the group, after its sibling draw");
+        assert_eq!(s.root[0].parent, None, "a root draw has no parent");
+        assert_eq!(s.root[1].parent, None, "the root group is not inside another pass");
+        assert_eq!(group_node.children[0].parent, Some(s.root[1].z), "a group child points at its composite pass");
+        assert_eq!(group_node.children[1].parent, Some(s.root[1].z), "the nested mask points at the same composite pass");
+        assert_eq!(mask_node.content[0].parent, Some(group_node.children[1].z), "mask content points at the mask pass");
+        assert_eq!(mask_node.mask[0].parent, Some(group_node.children[1].z), "mask coverage points at the mask pass");
+        assert_eq!(mask_node.content[0].z.depth, 2, "parent does not replace the explicit Z depth");
     }
 
     #[test]
