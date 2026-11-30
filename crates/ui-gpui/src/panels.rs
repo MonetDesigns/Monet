@@ -387,12 +387,21 @@ pub(crate) struct PopupReqs {
     last_toggle: Rc<std::cell::RefCell<Option<(u64, String, usize)>>>,
     /// 渲染帧号（`sync_open` 每帧 +1），只为上面的同帧覆盖提供帧标识。
     frame: Rc<std::cell::Cell<u64>>,
+    /// 请求固定归属到哪个窗口（默认 `windows::current()`）。材质设置窗里的色块必须把取色器
+    /// 开在**主窗口**右边：不钉住的话请求归属到材质窗自己，取色器会把材质窗的内容替换掉。
+    owner: Option<u64>,
 }
 
 impl PopupReqs {
     pub(crate) fn request(&self, w: crate::popovers::WindowState) {
-        self.slot.borrow_mut().push((crate::windows::current(), w));
+        let owner = self.owner.unwrap_or_else(crate::windows::current);
+        self.slot.borrow_mut().push((owner, w));
         self.cmds.wake();
+    }
+
+    /// 把后续的开窗请求固定归属到 `owner`（见字段注释）。
+    pub(crate) fn with_owner(self, owner: u64) -> Self {
+        Self { owner: Some(owner), ..self }
     }
 
     /// 这个触发按钮打开的窗口现在是否开着（用于 `.active(...)`）。
@@ -2104,6 +2113,7 @@ impl RightFields {
             close_req: self.popup_close_req.clone(),
             frame: self.popup_frame.clone(),
             last_toggle: self.popup_last_toggle.clone(),
+            owner: None,
         }
     }
 

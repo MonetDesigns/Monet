@@ -254,6 +254,8 @@ pub(crate) enum Setting {
     /// `paint` is shared so the swatch follows edits made in hex/alpha or the colour picker.
     EffectColor {
         tab: u8,
+        /// 行首标签（`Color 1`…）。空串是不带标签的窄行。
+        label: SharedString,
         paint: Rc<RefCell<figcraft_color::Color>>,
         hex_ed: Entity<TextEdit>,
         op_ed: Entity<TextEdit>,
@@ -1973,6 +1975,9 @@ impl WindowState {
                 // 以前这里把 r/g/b/a 摊成四条滑杆，等于绕过 `ColorField` 自己拼了一套输入。
                 if !color_pushed {
                     color_pushed = true;
+                    // 触发标识按材质区分：以前是常量 `material-color`，换一份材质后取色器
+                    // 会以为自己还开着（或关不掉）。
+                    let trigger = format!("material-color-{}", crate::wgsl_material::effect_id(&binding.path));
                     settings.push(material_color_row(
                         cx,
                         &specs,
@@ -1980,6 +1985,8 @@ impl WindowState {
                         cmds.clone(),
                         ids.clone(),
                         popups.clone(),
+                        SharedString::from("Color 1"),
+                        SharedString::from(trigger),
                     ));
                 }
                 continue;
@@ -6961,14 +6968,21 @@ impl WindowState {
                         .into_any_element(),
                 )
             }
-            Setting::EffectColor { tab: st, paint, hex_ed, op_ed, picker_write, trigger, bind_field, bound, vars, popups } => {
+            Setting::EffectColor { tab: st, label, paint, hex_ed, op_ed, picker_write, trigger, bind_field, bound, vars, popups } => {
                 if *st != tab {
                     return None;
                 }
                 let color = *paint.borrow();
                 let hex = color.to_css_hex();
                 let opacity = (f64::from(color.a) * 100.0).round() as i64;
-                let width = if bind_field.is_some() { 196.0 } else { 214.0 };
+                // 有标签时控件不再吃满整行：标签占 76px，色块 + hex + 透明度挤在剩下的宽度里。
+                let width = if !label.is_empty() {
+                    128.0
+                } else if bind_field.is_some() {
+                    196.0
+                } else {
+                    214.0
+                };
                 let cf = crate::widgets::ColorField::new(
                     cx,
                     figcraft_color::Paint::solid(color),
@@ -7049,20 +7063,17 @@ impl WindowState {
                             );
                         })
                         .child(crate::widgets::variable_button());
-                    return Some(
-                        div()
-                            .w_full()
-                            .h(pt(28.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(pt(4.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(cf))
-                            .child(var)
-                            .into_any_element(),
-                    );
+                    let mut row = div().w_full().h(pt(28.0)).flex().flex_row().items_center().gap(pt(4.0));
+                    if !label.is_empty() {
+                        row = row.child(label_cell(label.clone(), &t));
+                    }
+                    return Some(row.child(div().flex_1().min_w(px(0.0)).child(cf)).child(var).into_any_element());
                 }
-                Some(div().w_full().h(pt(28.0)).flex().items_center().child(cf).into_any_element())
+                let mut row = div().w_full().h(pt(28.0)).flex().items_center().gap(pt(4.0));
+                if !label.is_empty() {
+                    row = row.child(label_cell(label.clone(), &t));
+                }
+                Some(row.child(div().flex_1().min_w(px(0.0)).child(cf)).into_any_element())
             }
             Setting::Slider { tab: st, label, value, min, max, step, suffix, on_change } => {
                 if *st != tab {
@@ -8763,6 +8774,7 @@ fn effect_color(
     let bound = bind_field.as_ref().and_then(|f| ctx.bound.get(f)).cloned().map(SharedString::from);
     Setting::EffectColor {
         tab: 0,
+        label: tr("Color").into(),
         paint: state,
         hex_ed,
         op_ed,
@@ -9765,6 +9777,18 @@ mod tests {
 /// 材质的一个颜色参数（`@fx group <field> color` 的四个通道）画成**一行**通用色块：
 /// 点色块开取色器，hex 与透明度在行内编辑——和填充 / 效果用的是同一个 `ColorField`。
 /// 以前这里把 r/g/b/a 摊成四条滑杆，等于在材质面板里自己拼了一套颜色输入。
+/// 效果行左侧的标签格：76 px、9 pt、次级文字色。与 `Setting::Slider` 的 `type_row` 同一套
+/// 尺寸，材质面板的 `Color 1` 因此和别的行左对齐。
+fn label_cell(label: SharedString, t: &crate::theme::Tokens) -> gpui::AnyElement {
+    div()
+        .flex_none()
+        .w(pt(76.0))
+        .text_size(pt(9.0))
+        .text_color(rgba(t.text_secondary))
+        .child(label)
+        .into_any_element()
+}
+
 fn material_color_row(
     cx: &mut App,
     specs: &[figcraft_render::wgsl_effect::ParamSpec],
@@ -9772,6 +9796,8 @@ fn material_color_row(
     cmds: Cmds,
     ids: Vec<figcraft_doc::NodeId>,
     popups: crate::panels::PopupReqs,
+    label: SharedString,
+    trigger: SharedString,
 ) -> Setting {
     let find = |suffix: &str| specs.iter().find(|p| p.group == "color" && p.field.ends_with(suffix));
     let (Some(r), Some(g), Some(b), Some(a)) = (find("_r"), find("_g"), find("_b"), find("_a")) else {
@@ -9831,11 +9857,12 @@ fn material_color_row(
     };
     Setting::EffectColor {
         tab: 0,
+        label,
         paint,
         hex_ed,
         op_ed,
         picker_write,
-        trigger: "material-color".into(),
+        trigger,
         bind_field: None,
         bound: None,
         vars: Vec::new(),

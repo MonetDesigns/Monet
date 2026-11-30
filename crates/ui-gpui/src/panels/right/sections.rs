@@ -2091,12 +2091,15 @@ fn wgsl_material_rows(f: &RightFields, d: &PanelData, col: f32, cx: &mut App) ->
     let cmds = f.cmds.clone();
     let label = SharedString::from(name.clone());
     let minus_ids = ids.clone();
+    // 材质窗里点色块要开取色器：请求必须归属**主窗口**，否则取色器会开在材质窗自己身上、
+    // 把材质窗的内容顶掉（用户 2026-11-30 指出）。此刻还在主窗口的右栏里，`current()` 即主窗。
+    let owner = crate::windows::current();
     let dd = Dropdown::new(label, col, None).fill().on_click(move |bounds, _window, cx: &mut App| {
         let name = name.clone();
         let binding = binding.clone();
         let cmds = cmds.clone();
         let ids = ids.clone();
-        let popups_for_settings = popups.clone();
+        let popups_for_settings = popups.clone().with_owner(owner);
         open_detached_with(popups.clone(), "wgsl-material-settings", Some(bounds.origin.y), cx, move |anchor, cx| {
             crate::popovers::WindowState::wgsl_material(cmds.clone(), cx, anchor, SharedString::from(name.clone()), binding.clone(), ids.clone(), popups_for_settings.clone())
         });
