@@ -645,9 +645,10 @@ fn current_variant_rows(f: &RightFields, c: &ComponentData) -> Vec<crate::widget
     let mut out: Vec<crate::widgets::FieldRow> = Vec::new();
     out.push(field_row_full(div().text_size(pt(11.0)).text_color(rgba(tokens().text_secondary)).child(tr("Current variant"))));
     for (name, values) in &c.variants {
-        // Figma：属性名一行小字在上，整行宽的下拉在下（不是「左标签 + 右下拉」）。
+        // Figma：属性名小字在左，下拉在右（本机 Figma 126 实测，不是上下排列）。
         let label = div()
-            .w_full()
+            .w(px(84.0))
+            .flex_none()
             .text_size(pt(11.0))
             .text_color(rgba(tokens().text_secondary))
             .child(SharedString::from(name.clone()));
@@ -657,9 +658,7 @@ fn current_variant_rows(f: &RightFields, c: &ComponentData) -> Vec<crate::widget
             .map(|v| (v.clone(), "component.editProperty", json!({ "id": owner.0, "name": name, "default": v })))
             .collect();
         let dd = pick_dropdown(f, current, 0.0, rows);
-        out.push(field_row_full(
-            div().w_full().flex().flex_col().gap(pt(4.0)).child(label).child(dd),
-        ));
+        out.push(field_row_full(div().flex().flex_row().items_center().gap(pt(8.0)).child(label).child(dd)));
     }
     out
 }
