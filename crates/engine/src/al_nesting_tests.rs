@@ -358,3 +358,26 @@ fn reorder_rejects_negative_and_fractional_indexes() {
         assert_eq!(kids(&s, f), vec![a, b, c]);
     }
 }
+
+/// A layer dropped into an auto layout used to come out of the drag **rewritten**: rotation set
+/// to zero, its size replaced by the neighbouring items', the plugin data (an external material
+/// binding lives there) gone. A flow slot decides where the box goes, not what the box is.
+#[test]
+fn a_dropped_layer_keeps_its_rotation_size_and_plugin_data() {
+    let mut s = Session::new();
+    let n = nest(&mut s);
+    let free = rect(&mut s, None, 400.0, 400.0, 270.0, 216.0);
+    set(&mut s, free, json!({"rotation": -18.98}));
+    s.doc_mut().unwrap().get_mut(free).unwrap().plugin_data.insert("figcraft.wgslMaterial".into(), "{\"path\":\"x.wgsl\"}".into());
+
+    let to = Point::new(bounds(&s, n.y).x0 + 5.0, bounds(&s, n.y).center().y);
+    let from = bounds(&s, free).center();
+    drag(&mut s, from, to);
+
+    assert_eq!(parent(&s, free), n.inner, "the drop did not land in the layout");
+    let doc = s.doc().unwrap();
+    let node = doc.node(free).unwrap();
+    assert!(node.plugin_data.contains_key("figcraft.wgslMaterial"), "the material binding is gone");
+    assert!(node.transform.as_coeffs()[1].abs() > 1e-6, "rotation was flattened: {:?}", node.transform.as_coeffs());
+    assert!((node.width - 270.0).abs() < 0.5 && (node.height - 216.0).abs() < 0.5, "size was rewritten: {}x{}", node.width, node.height);
+}
