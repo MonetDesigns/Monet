@@ -293,6 +293,132 @@ impl Tokens {
     pub fn dark() -> Self {
         Self::new(true, Accent::Green)
     }
+
+    /// 覆盖 [`THEME_SLOTS`] 里给出的颜色（Preferences ▸ 主题颜色 的一列）。
+    ///
+    /// 只覆盖列里写了的槽：没写的格子继续用内置主题，所以一列新调色板与内置主题完全一致，
+    /// 用户只改自己想改的那几格。改 `accent` 时 `accent_on` 跟着重算，避免强调色上的字看不清。
+    pub fn with_colors(mut self, colors: &std::collections::BTreeMap<String, String>) -> Self {
+        let mut accent_changed = false;
+        for (key, value) in colors {
+            let Some(c) = theme_color32(value) else { continue };
+            match key.as_str() {
+                "panel" => {
+                    self.bg = c;
+                    self.panel = c;
+                }
+                "canvas" => self.canvas = c,
+                "border" => self.border = c,
+                "border_strong" => self.border_strong = c,
+                "text" => self.text = c,
+                "text_secondary" => self.text_secondary = c,
+                "text_tertiary" => self.text_tertiary = c,
+                "icon" => self.icon = c,
+                "hover" => self.hover = c,
+                "pressed" => self.pressed = c,
+                "field" => self.field = c,
+                "selected_row" => self.selected_row = c,
+                "selected_row_child" => self.selected_row_child = c,
+                "accent" => {
+                    self.accent = c;
+                    accent_changed = true;
+                }
+                "accent_hover" => self.accent_hover = c,
+                "danger" => self.danger = c,
+                "warning" => self.warning = c,
+                "success" => self.success = c,
+                "menu" => self.menu = c,
+                "guide" => self.guide = c,
+                _ => {}
+            }
+        }
+        if accent_changed {
+            self.accent_on = ink_on(self.accent);
+        }
+        self
+    }
+
+    /// 主题颜色表里一个槽当前的色（列没写这个槽时，表显示的就是这里的内置值）。
+    pub fn slot(&self, key: &str) -> Option<Color32> {
+        Some(match key {
+            "panel" => self.panel,
+            "canvas" => self.canvas,
+            "border" => self.border,
+            "border_strong" => self.border_strong,
+            "text" => self.text,
+            "text_secondary" => self.text_secondary,
+            "text_tertiary" => self.text_tertiary,
+            "icon" => self.icon,
+            "hover" => self.hover,
+            "pressed" => self.pressed,
+            "field" => self.field,
+            "selected_row" => self.selected_row,
+            "selected_row_child" => self.selected_row_child,
+            "accent" => self.accent,
+            "accent_hover" => self.accent_hover,
+            "danger" => self.danger,
+            "warning" => self.warning,
+            "success" => self.success,
+            "menu" => self.menu,
+            "guide" => self.guide,
+            _ => return None,
+        })
+    }
+}
+
+/// 主题颜色表固定的一行：存进偏好的槽名 + 界面上的标签（英文键，走 `tr`）。
+pub struct ThemeSlot {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// Preferences ▸ 主题颜色 的固定行，按界面顺序。左边这些项不能增删；右侧的列才是调色板。
+pub const THEME_SLOTS: &[ThemeSlot] = &[
+    ThemeSlot { key: "panel", label: "Panel" },
+    ThemeSlot { key: "canvas", label: "Canvas" },
+    ThemeSlot { key: "border", label: "Border" },
+    ThemeSlot { key: "border_strong", label: "Border strong" },
+    ThemeSlot { key: "text", label: "Text" },
+    ThemeSlot { key: "text_secondary", label: "Secondary text" },
+    ThemeSlot { key: "text_tertiary", label: "Tertiary text" },
+    ThemeSlot { key: "icon", label: "Icon" },
+    ThemeSlot { key: "hover", label: "Hover" },
+    ThemeSlot { key: "pressed", label: "Pressed" },
+    ThemeSlot { key: "field", label: "Field" },
+    ThemeSlot { key: "selected_row", label: "Selected row" },
+    ThemeSlot { key: "accent", label: "Accent" },
+    ThemeSlot { key: "accent_hover", label: "Accent hover" },
+    ThemeSlot { key: "danger", label: "Danger" },
+    ThemeSlot { key: "warning", label: "Warning" },
+    ThemeSlot { key: "success", label: "Success" },
+    ThemeSlot { key: "menu", label: "Menu" },
+    ThemeSlot { key: "guide", label: "Guide" },
+];
+
+/// 一个偏好的大小（`#rgb` / `#rrggbb` / `#rrggbbaa`）→ 画布颜色。不是颜色就是 `None`，
+/// 绝不 panic（存储文件可能是手改的、带非 ASCII 的）。
+pub fn theme_color32(v: &str) -> Option<Color32> {
+    let hex = v.trim().strip_prefix('#')?;
+    let byte = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| u8::from_str_radix(s, 16).ok());
+    let bytes = hex.as_bytes();
+    match bytes.len() {
+        3 => {
+            let n = |b: u8| (b as char).to_digit(16).map(|d| (d * 17) as u8);
+            Some(Color32::from_rgb(n(bytes[0])?, n(bytes[1])?, n(bytes[2])?))
+        }
+        6 => Some(Color32::from_rgb(byte(&bytes[0..2])?, byte(&bytes[2..4])?, byte(&bytes[4..6])?)),
+        8 => Some(Color32::from_rgba_unmultiplied(byte(&bytes[0..2])?, byte(&bytes[2..4])?, byte(&bytes[4..6])?, byte(&bytes[6..8])?)),
+        _ => None,
+    }
+}
+
+/// 某个亮/暗模式 + 强调色下的完整令牌：内置一套，再叠上偏好里指定的那一列（若有）。
+pub fn tokens_for(dark: bool, accent: Accent, table: &figcraft_engine::ThemeTable) -> Tokens {
+    let mut t = Tokens::new(dark, accent);
+    if let Some(palette) = table.in_use(dark) {
+        t = t.with_colors(&palette.colors);
+    }
+    t
 }
 
 /// 当前强调色的主色（替代旧 `BRAND` 常量）。

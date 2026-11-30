@@ -52,6 +52,161 @@ impl Default for VariablesLayout {
     }
 }
 
+/// One column of the Preferences ▸ Theme colours table: a named palette over the table's **fixed**
+/// colour slots (the slots are the interface's own; only the values differ per column).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemePalette {
+    /// Stable id (`p1`, `p2`…); the light and dark choices name a palette by it.
+    pub id: String,
+    pub name: String,
+    /// `"light"`, `"dark"` or `""` (kept in the table, not in use). Derived from
+    /// [`ThemeTable::light`] / [`ThemeTable::dark`] by [`ThemeTable::normalize`]; kept in the file
+    /// so an exported table reads on its own.
+    pub kind: String,
+    /// Slot key → `#rrggbb` / `#rrggbbaa`. A slot that is missing follows the built-in theme.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub colors: BTreeMap<String, String>,
+}
+
+/// The Theme colours table: fixed slots down the side, palettes across. At most one palette is the
+/// light theme and one the dark theme; every other column is kept but unused.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeTable {
+    pub palettes: Vec<ThemePalette>,
+    /// The palette the light theme uses (`None`: the built-in light theme).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+    /// The palette the dark theme uses (`None`: the built-in dark theme).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark: Option<String>,
+}
+
+/// The most palettes a table keeps (an imported file can't grow it without bound).
+pub const MAX_THEME_PALETTES: usize = 256;
+
+/// The most colours one palette keeps.
+pub const MAX_THEME_COLORS: usize = 128;
+
+/// A theme colour slot's key: lower-case letters, digits and `_`, at most 32 of them.
+pub fn theme_slot_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 32 && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A colour as the table stores it: `#rgb` is expanded, `#rrggbb` and `#rrggbbaa` are lower-cased;
+/// anything else is not a colour.
+pub fn theme_color(v: &str) -> Option<String> {
+    let hex = v.trim().strip_prefix('#')?;
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let b: Vec<char> = hex.chars().collect();
+            Some(format!("#{0}{0}{1}{1}{2}{2}", b[0], b[1], b[2]).to_ascii_lowercase())
+        }
+        6 | 8 => Some(format!("#{hex}").to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+impl ThemeTable {
+    pub fn palette(&self, id: &str) -> Option<&ThemePalette> {
+        self.palettes.iter().find(|p| p.id == id)
+    }
+
+    pub fn index(&self, id: &str) -> Option<usize> {
+        self.palettes.iter().position(|p| p.id == id)
+    }
+
+    /// The palette the light or dark theme uses, if one is assigned.
+    pub fn in_use(&self, dark: bool) -> Option<&ThemePalette> {
+        let id = if dark { self.dark.as_deref() } else { self.light.as_deref() }?;
+        self.palette(id)
+    }
+
+    /// The next free palette id.
+    pub fn next_id(&self) -> String {
+        let mut n = 1usize;
+        while self.palettes.iter().any(|p| p.id == format!("p{n}")) {
+            n += 1;
+        }
+        format!("p{n}")
+    }
+
+    /// `base`, or `base 2`, `base 3`… when a palette already has that name.
+    pub fn unique_name(&self, base: &str) -> String {
+        if !self.palettes.iter().any(|p| p.name == base) {
+            return base.to_string();
+        }
+        let mut n = 2usize;
+        while self.palettes.iter().any(|p| p.name == format!("{base} {n}")) {
+            n += 1;
+        }
+        format!("{base} {n}")
+    }
+
+    /// Set each palette's `kind` from the light and dark choices — the two choices are the model,
+    /// `kind` only says what the file looks like.
+    pub fn sync_kinds(&mut self) {
+        for p in &mut self.palettes {
+            p.kind = if self.light.as_deref() == Some(p.id.as_str()) {
+                "light".into()
+            } else if self.dark.as_deref() == Some(p.id.as_str()) {
+                "dark".into()
+            } else {
+                String::new()
+            };
+        }
+    }
+
+    /// Make a table read from a file (or typed by hand into the settings file) safe to use: real
+    /// ids, non-empty names, valid colours, and light/dark naming palettes that exist.
+    pub fn normalize(&mut self) {
+        if self.palettes.len() > MAX_THEME_PALETTES {
+            self.palettes.truncate(MAX_THEME_PALETTES);
+        }
+        for (i, p) in self.palettes.iter_mut().enumerate() {
+            p.name = p.name.trim().chars().filter(|c| !c.is_control()).take(48).collect();
+            if p.name.is_empty() {
+                p.name = format!("Palette {}", i + 1);
+            }
+            p.colors.retain(|k, v| theme_slot_key(k) && !v.trim().is_empty());
+            if p.colors.len() > MAX_THEME_COLORS {
+                let keep: Vec<_> = p.colors.keys().take(MAX_THEME_COLORS).cloned().collect();
+                p.colors.retain(|k, _| keep.contains(k));
+            }
+            let colors = std::mem::take(&mut p.colors);
+            p.colors = colors.into_iter().filter_map(|(k, v)| theme_color(&v).map(|c| (k, c))).collect();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut next = 1usize;
+        for p in &mut self.palettes {
+            if p.id.is_empty() || !seen.insert(p.id.clone()) {
+                while seen.contains(&format!("p{next}")) {
+                    next += 1;
+                }
+                p.id = format!("p{next}");
+                seen.insert(p.id.clone());
+                next += 1;
+            }
+        }
+        let ids: std::collections::BTreeSet<String> = self.palettes.iter().map(|p| p.id.clone()).collect();
+        self.light = self.light.take().filter(|id| ids.contains(id));
+        self.dark = self.dark.take().filter(|id| ids.contains(id) && self.light.as_ref() != Some(id));
+        self.sync_kinds();
+    }
+}
+
+/// Reads the theme table and makes it usable at once, so a settings file edited by hand never
+/// costs the other preferences (nor opens a table with broken ids).
+fn read_theme_table<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ThemeTable, D::Error> {
+    let mut table = ThemeTable::deserialize(d)?;
+    table.normalize();
+    Ok(table)
+}
+
 /// App-wide preferences that commands read (nudge amounts, behaviours).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,6 +228,10 @@ pub struct Prefs {
     pub theme: String,
     /// The brand accent colour: "blue", "green", "yellow" or "pink" (default "pink").
     pub accent: String,
+    /// Preferences ▸ Theme colours: the fixed colour slots with one palette column per entry, and
+    /// which palette is the light theme and which the dark theme (the others are kept unused).
+    #[serde(deserialize_with = "read_theme_table")]
+    pub theme_table: ThemeTable,
     /// The widths of the main window's left and right panels (the interface keeps them within its
     /// limits; other windows have their own while they are open).
     pub panel_widths: (f32, f32),
@@ -188,6 +347,7 @@ impl Default for Prefs {
             invert_zoom: false,
             theme: "system".into(),
             accent: "pink".into(),
+            theme_table: ThemeTable::default(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             variables: VariablesLayout::default(),
