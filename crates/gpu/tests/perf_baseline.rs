@@ -212,4 +212,49 @@ fn performance_baseline() {
     } else {
         println!("PERF D gpu skipped=no-adapter");
     }
+
+    // E. A progressive ramp past the shader's scan (150 device px) at 1080p. This page used to be
+    // refused by the renderer and drawn on the CPU; the chain now rides the halvings.
+    {
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let view = View { origin: (0.0, 0.0), scale: 1.0, width: 1920, height: 1080 };
+        let hero = doc.create(page, NodeKind::Rectangle, "Hero", 240.0, 120.0, 1440.0, 840.0).expect("hero");
+        if let Some(n) = doc.node_mut(hero) {
+            n.corners.radii = [32.0; 4];
+            n.fills = vec![Paint::solid(Color::new(0.86, 0.36, 0.16, 1.0))];
+            n.effects = vec![figcraft_doc::Effect {
+                kind: figcraft_doc::EffectKind::LayerBlur(figcraft_doc::Blur {
+                    radius: 300.0,
+                    blur_type: figcraft_doc::BlurType::Progressive,
+                    start_radius: 0.0,
+                    start: (0.0, 0.5),
+                    end: (1.0, 0.5),
+                }),
+                visible: true,
+            }];
+        }
+        let scene = doc_scene::build(&doc, page, &Viewport { origin: view.origin, scale: view.scale, width: view.width, height: view.height });
+        println!(
+            "PERF E deep-ramp scene={}x{} items={} supported={} unsupported={}",
+            scene.width,
+            scene.height,
+            scene.items.len(),
+            scene.is_supported(),
+            scene.unsupported_features().len()
+        );
+        let cpu = measure_cpu(&doc, page, &view, 1);
+        println!("PERF E cpu p50={:.1}ms", pct(cpu, 0.5));
+        if let Some(mut renderer) = Renderer::new() {
+            if scene.is_supported() {
+                let _ = renderer.render(&scene).expect("warmup");
+                let gpu = measure_gpu(&scene, &mut renderer, 4);
+                println!("PERF E gpu p50={:.1}ms p90={:.1}ms", pct(gpu.clone(), 0.5), pct(gpu.clone(), 0.9));
+            } else {
+                println!("PERF E gpu skipped=unsupported");
+            }
+        } else {
+            println!("PERF E gpu skipped=no-adapter");
+        }
+    }
 }

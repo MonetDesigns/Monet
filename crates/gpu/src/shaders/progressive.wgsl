@@ -25,7 +25,10 @@ struct Params {
   s0: f32,
   s1: f32,
   level_count: u32,
-  pad0: u32,
+  // How many device pixels one texel of the level chain covers. A blur wider than the scan is
+  // seeded down to the chain size and blurred there (a tent scales with resolution), so the
+  // eight levels can be smaller than the frame and get read back up here.
+  divisor: f32,
   levels: array<vec4<f32>, 2>,
   color: vec4<f32>,
 };
@@ -39,6 +42,7 @@ struct Params {
 @group(0) @binding(6) var t6: texture_2d<f32>;
 @group(0) @binding(7) var t7: texture_2d<f32>;
 @group(0) @binding(8) var<uniform> params: Params;
+@group(0) @binding(9) var samp: sampler;
 @group(1) @binding(0) var<storage, read> insts: array<Inst>;
 
 struct VsOut {
@@ -121,16 +125,18 @@ fn level_at(i: u32) -> f32 {
   return params.levels[i / 4u][i % 4u];
 }
 
-fn level_alpha(i: u32, coord: vec2<i32>) -> f32 {
+// Bilinear on purpose: at `divisor` 1 the sample point is a texel centre, which returns that texel
+// exactly (the point read this replaced), and above 1 it is what keeps the chain from going blocky.
+fn level_alpha(i: u32, uv: vec2<f32>) -> f32 {
   switch i {
-    case 0u: { return textureLoad(t0, coord, 0).a; }
-    case 1u: { return textureLoad(t1, coord, 0).a; }
-    case 2u: { return textureLoad(t2, coord, 0).a; }
-    case 3u: { return textureLoad(t3, coord, 0).a; }
-    case 4u: { return textureLoad(t4, coord, 0).a; }
-    case 5u: { return textureLoad(t5, coord, 0).a; }
-    case 6u: { return textureLoad(t6, coord, 0).a; }
-    default: { return textureLoad(t7, coord, 0).a; }
+    case 0u: { return textureSampleLevel(t0, samp, uv, 0.0).a; }
+    case 1u: { return textureSampleLevel(t1, samp, uv, 0.0).a; }
+    case 2u: { return textureSampleLevel(t2, samp, uv, 0.0).a; }
+    case 3u: { return textureSampleLevel(t3, samp, uv, 0.0).a; }
+    case 4u: { return textureSampleLevel(t4, samp, uv, 0.0).a; }
+    case 5u: { return textureSampleLevel(t5, samp, uv, 0.0).a; }
+    case 6u: { return textureSampleLevel(t6, samp, uv, 0.0).a; }
+    default: { return textureSampleLevel(t7, samp, uv, 0.0).a; }
   }
 }
 
@@ -189,16 +195,17 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
   }
   f = round(f * 255.0) / 255.0;
 
-  let coord = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), vec2<i32>(textureDimensions(t0)) - 1);
+  let dims = vec2<f32>(textureDimensions(t0));
+  let uv = (in.pos.xy + vec2<f32>(0.5)) / (dims * max(params.divisor, 1.0));
   // Only two levels have nonzero weights: `k` and `k+1`. A quantised weight of zero must not read
   // the other texture at all, and the eight-binding array stays a fixed binding layout.
   var acc = 0.0;
   if (f <= 0.0) {
-    acc = level_alpha(k, coord);
+    acc = level_alpha(k, uv);
   } else if (f >= 1.0 || k + 1u >= n) {
-    acc = level_alpha(min(k + 1u, n - 1u), coord);
+    acc = level_alpha(min(k + 1u, n - 1u), uv);
   } else {
-    acc = (1.0 - f) * level_alpha(k, coord) + f * level_alpha(k + 1u, coord);
+    acc = (1.0 - f) * level_alpha(k, uv) + f * level_alpha(k + 1u, uv);
   }
   let a = params.color.a * acc;
   if (!(a > 0.0)) {

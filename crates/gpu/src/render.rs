@@ -581,7 +581,8 @@ struct ProgressiveParams {
     s0: f32,
     s1: f32,
     level_count: u32,
-    _pad0: u32,
+    /// Device pixels per chain texel; 1 when the levels are the size of the frame.
+    divisor: f32,
     levels: [[f32; 4]; 2],
     color: [f32; 4],
 }
@@ -595,6 +596,8 @@ struct ProgressiveResources {
     silhouette_msaa_view: wgpu::TextureView,
     silhouette: wgpu::Texture,
     silhouette_view: wgpu::TextureView,
+    /// The halvings that seed the chain when a level is wider than the scan; empty at divisor 1.
+    seeds: Vec<SeedPass>,
     ping: wgpu::Texture,
     ping_view: wgpu::TextureView,
     levels: wgpu::Texture,
@@ -1530,7 +1533,7 @@ impl Renderer {
                 binding: i,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
@@ -1541,6 +1544,14 @@ impl Renderer {
             binding: 8,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        });
+        // The chain can be smaller than the frame, so the eight levels are read back through a
+        // linear sampler (at full resolution that returns the texel the point read used to get).
+        progressive_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 9,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         });
         let progressive_layout =
@@ -2408,11 +2419,10 @@ impl Renderer {
             return None;
         }
         use wgpu::TextureUsages as U;
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let texture = |label: &str, samples: u32, usage: U| {
+        let texture = |label: &str, (w, h): (u32, u32), samples: u32, usage: U| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
@@ -2421,15 +2431,46 @@ impl Renderer {
                 view_formats: &[],
             })
         };
-        let silhouette_msaa = texture("progressive-msaa", SAMPLES, U::RENDER_ATTACHMENT);
+        // The silhouette keeps frame resolution: the shape rasteriser works in device pixels. What
+        // scales is the blur below it — the same 2^k chain a background blur rides when its sigma
+        // is past the scan, because a tent scales exactly with resolution and a progressive level's
+        // sigma is just a sigma.
+        let divisor = backdrop_divisor(plan.s0.max(plan.s1));
+        let halvings = divisor.trailing_zeros() as usize;
+        let mut sizes = vec![(width.max(1), height.max(1))];
+        for _ in 0..halvings {
+            let (w, h) = *sizes.last().expect("the frame is level zero");
+            if w <= 1 || h <= 1 {
+                break;
+            }
+            sizes.push(((w / 2).max(1), (h / 2).max(1)));
+        }
+        let chain = *sizes.last().expect("the frame is level zero");
+        if sizes.len() > 3 {
+            sizes.truncate(3);
+            sizes.push(chain);
+        }
+        let silhouette_msaa = texture("progressive-msaa", (width, height), SAMPLES, U::RENDER_ATTACHMENT);
         let silhouette_msaa_view = silhouette_msaa.create_view(&wgpu::TextureViewDescriptor::default());
-        let silhouette = texture("progressive-silhouette", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let silhouette = texture("progressive-silhouette", (width, height), 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
         let silhouette_view = silhouette.create_view(&wgpu::TextureViewDescriptor::default());
-        let ping = texture("progressive-ping", 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let mut seeds: Vec<SeedPass> = Vec::new();
+        for level in sizes.iter().skip(1) {
+            let t = texture("progressive-half", *level, 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let view = t.create_view(&wgpu::TextureViewDescriptor::default());
+            let above = match seeds.last() {
+                Some(prev) => &prev.view,
+                None => &silhouette_view,
+            };
+            let bind = self.resample_bind(above);
+            seeds.push(SeedPass { _texture: t, view, bind });
+        }
+        let source = seeds.last().map(|s| s.view.clone()).unwrap_or_else(|| silhouette_view.clone());
+        let ping = texture("progressive-ping", chain, 1, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
         let ping_view = ping.create_view(&wgpu::TextureViewDescriptor::default());
         let levels = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("progressive-levels"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 8 },
+            size: wgpu::Extent3d { width: chain.0, height: chain.1, depth_or_array_layers: 8 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -2455,8 +2496,8 @@ impl Renderer {
         let mut blur_binds = Vec::with_capacity(plan.levels.len());
         let mut blur_params = Vec::with_capacity(plan.levels.len() * 2);
         for sigma in plan.levels.iter() {
-            let radius = tent_radius(*sigma);
-            let inputs: [&wgpu::TextureView; 2] = [&silhouette_view, &ping_view];
+            let radius = tent_radius(sigma / divisor as f32);
+            let inputs: [&wgpu::TextureView; 2] = [&source, &ping_view];
             let mut binds = Vec::with_capacity(2);
             for (i, input) in inputs.iter().enumerate() {
                 let params = [radius as i32, i32::from(i == 0), 0, 0];
@@ -2491,7 +2532,7 @@ impl Renderer {
             s0: plan.s0,
             s1: plan.s1,
             level_count: plan.levels.len() as u32,
-            _pad0: 0,
+            divisor: divisor as f32,
             levels: levels_flat,
             color: [plan.color.r, plan.color.g, plan.color.b, plan.color.a],
         };
@@ -2509,6 +2550,7 @@ impl Renderer {
             })
             .collect();
         entries.push(wgpu::BindGroupEntry { binding: 8, resource: params_buffer.as_entire_binding() });
+        entries.push(wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("progressive"),
             layout: &self.progressive_layout,
@@ -2520,6 +2562,7 @@ impl Renderer {
             silhouette_msaa_view,
             silhouette,
             silhouette_view,
+            seeds,
             ping,
             ping_view,
             levels,
@@ -3468,9 +3511,11 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         }
 
         // Blur sigma is a shader loop bound. Validate at the renderer boundary too, because a
-        // hand-built `Scene` does not go through the document front end.
+        // hand-built `Scene` does not go through the document front end. A progressive level past
+        // the bound is not refused: its chain rides the 2^k halvings, so only the shadow pass (which
+        // has no chain of its own) is still bounded here.
         let bad_blur = shadow_plans.iter().any(|plan| !plan.sigma.is_finite() || plan.sigma > MAX_BLUR_SIGMA)
-            || progressive_plans.iter().any(|plan| !plan.s0.is_finite() || !plan.s1.is_finite() || plan.s0.max(plan.s1) > MAX_BLUR_SIGMA);
+            || progressive_plans.iter().any(|plan| !plan.s0.is_finite() || !plan.s1.is_finite());
         if bad_blur {
             return Err(unsupported("blur-radius", "a blur radius is past the GPU work limit".into()));
         }
@@ -3848,6 +3893,25 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                 pass.set_bind_group(1, bind_shadow, &[]);
                 pass.draw(0..6, plan.first..plan.first + 1);
                 drop(pass);
+                // The halvings that bring the silhouette down to the chain's resolution.
+                for seed in &res.seeds {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("progressive half"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &seed.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.resample_pipeline);
+                    pass.set_bind_group(0, &seed.bind, &[]);
+                    pass.draw(0..3, 0..1);
+                }
                 for (level, binds) in res.blur_binds.iter().enumerate() {
                     for (k, blur_bind) in binds.iter().enumerate() {
                         let view = if k % 2 == 0 { &res.ping_view } else { &res.level_views[level] };

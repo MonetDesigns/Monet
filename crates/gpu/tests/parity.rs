@@ -1880,3 +1880,39 @@ fn text_glyphs_match_the_cpu() {
     let report = compare_interiors(&cpu, &gpu, SIZE as usize, SIZE as usize, Tolerance::SOLID).expect("comparable");
     assert!(report.passes(Tolerance::SOLID), "{}", report.summary());
 }
+
+/// A progressive ramp whose far end is past the shader's scan (150 device px, the bound is 128).
+/// The levels ride the 2^k halvings, so the page stays on the GPU instead of falling to the CPU —
+/// the last "refuse the whole frame" left in the renderer.
+#[test]
+fn a_progressive_blur_past_the_scan_rides_the_downsample_chain() {
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    transparent_page(&mut doc, page);
+    let card = rect(&mut doc, page, "Deep ramp", 20.0, 20.0, 160.0, 160.0, 16.0, Paint::solid(Color::new(0.85, 0.35, 0.15, 1.0)));
+    if let Ok(n) = doc.get_mut(card) {
+        n.effects = vec![figcraft_doc::Effect {
+            kind: figcraft_doc::EffectKind::LayerBlur(figcraft_doc::Blur {
+                radius: 300.0,
+                blur_type: figcraft_doc::BlurType::Progressive,
+                start_radius: 0.0,
+                start: (0.5, 0.0),
+                end: (0.5, 1.0),
+            }),
+            visible: true,
+        }];
+    }
+
+    let scene = doc_scene::build(&doc, page, &viewport());
+    assert_eq!(scene.progressive_blur_count(), 1);
+    let cpu = cpu_pixels(&doc, page);
+    let Some(gpu) = gpu_pixels(&doc, page) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    // A kernel wider than a tenth of the frame cannot be judged to three levels per channel: the
+    // chain runs at half resolution, and both sides quantise a 150 px tent into 8 bits.
+    let tol = Tolerance { per_channel: 4, max_bad_ratio: 0.03 };
+    let report = compare_interiors(&cpu, &gpu, SIZE as usize, SIZE as usize, tol).expect("comparable");
+    assert!(report.passes(tol), "{}", report.summary());
+}
