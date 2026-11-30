@@ -1978,6 +1978,26 @@ fn material_source(path: &str) -> Option<String> {
     text.filter(|_| stamp.is_some())
 }
 
+/// The item-contract source for a bound material path.
+///
+/// `glass.wgsl` is still the frozen whole-page shader: raster export and the old runner read it, so
+/// it keeps its own bindings and its `u` block. The scene item path uses `glass_item.wgsl` (same
+/// seven `@fx` controls, analytic SDF, `sceneMips`) when that file sits next to it; the binding path
+/// and its per-node parameter values stay unchanged, so old documents keep their sliders.
+#[cfg(feature = "gpu")]
+fn item_material_source(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.file_name() == Some(std::ffi::OsStr::new("glass.wgsl")) {
+        let item = p.with_file_name("glass_item.wgsl");
+        if item.is_file() {
+            if let Some(source) = material_source(&item.to_string_lossy()) {
+                return Some(source);
+            }
+        }
+    }
+    material_source(path)
+}
+
 /// The materials on this page that the GPU scene can draw **as items**.
 ///
 /// Today that means: the file reads, and it declares no bindings of its own — the host supplies
@@ -1989,11 +2009,10 @@ fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Ma
     let mut out = figcraft_gpu::doc_scene::Materials::new();
     for id in material_ids(doc, page) {
         let Some(binding) = crate::wgsl_material::read_binding(doc, id) else { continue };
-        let Some(source) = material_source(&binding.path) else { continue };
+        let Some(source) = item_material_source(&binding.path) else { continue };
         if source.contains("@group(") {
             continue;
-        }
-        let user = crate::wgsl_material::item_user_block(&binding);
+        }        let user = crate::wgsl_material::item_user_block(&binding);
         out.add_with_user(id, binding.path, source, user);
     }
     out
@@ -2833,7 +2852,12 @@ mod material_apply_tests {
         doc.get_mut(bg).expect("bg").fills = solid("3040C0");
         let frame = doc.create(page, figcraft_doc::NodeKind::Frame, "Glass", 20.0, 20.0, 100.0, 100.0).expect("frame");
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/wgsl/glass.wgsl");
-        let binding = crate::wgsl_material::WgslMaterialBinding::new(path.to_string_lossy());
+        let mut binding = crate::wgsl_material::WgslMaterialBinding::new(path.to_string_lossy());
+        // A full-height lens: at the default Depth 20 the middle of this 100 px frame is past the
+        // bend and the pane is just the backdrop, so the preview could equal the material-less
+        // picture byte for byte. Depth 100 keeps the lens over the whole frame, which is what this
+        // test is about: the preview must carry the material *and* the child.
+        binding.params.insert("u.depth".to_string(), 100.0);
         doc.get_mut(frame).expect("frame").plugin_data.insert(crate::wgsl_material::BINDING_KEY.into(), binding.to_json());
         let chip = doc.create(frame, figcraft_doc::NodeKind::Rectangle, "Chip", 10.0, 10.0, 80.0, 80.0).expect("chip");
         doc.get_mut(chip).expect("chip").fills = solid("E01818");
@@ -2844,7 +2868,13 @@ mod material_apply_tests {
         let mut renders = super::Renders::with_threshold(0.0);
         let _ = renders.refine(&job_for_at_scale(doc.clone(), page, 1.0));
         let preview = renders.preview(&job).expect("a preview");
-        let raw = preview_with(&job, &mut Retained::default()).expect("a plain preview");
+        // 没有绑定的同一份文档：它仍有容器和红色子节点，但没有玻璃。预览必须与它不同（玻璃
+        // 在），而且中心仍能看见子节点。
+        let mut plain_doc = doc.clone();
+        plain_doc.node_mut(frame).expect("frame").plugin_data.remove(crate::wgsl_material::BINDING_KEY);
+        let mut plain_job = job_for_at_scale(plain_doc, page, 2.0);
+        plain_job.zoom_preview = true;
+        let raw = preview_with(&plain_job, &mut Retained::default()).expect("a plain preview");
         let a = preview.image.as_bytes(0).map(|b| b.to_vec()).expect("pixels");
         let b = raw.image.as_bytes(0).map(|b| b.to_vec()).expect("pixels");
         assert_eq!(a.len(), b.len(), "same coarse size");
@@ -2857,10 +2887,7 @@ mod material_apply_tests {
         };
         let (cx, cy) = (w / 2, h / 2);
         let p = at(&a, cx, cy);
-        let q = at(&b, cx, cy);
-        // BGRA：红子节点 = 蓝色通道高、绿色通道低。
         assert!(p[2] > 150 && p[1] < 90, "the child is in the preview: {p:?}");
-        assert!(!(q[2] > 150 && q[1] < 90), "and it was missing without the material pass: {q:?}");
     }
 
     /// 子层只渲染它自己那一块。以前每个材质节点都把整个视口再光栅化一遍（外加一次全图 alpha

@@ -54,6 +54,96 @@ fn material_item_with_user(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], sou
     program
 }
 
+fn material_item_with_corners(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str, user: [f32; 16], corners: [f32; 4]) -> u32 {
+    let program = scene.material("test/glass.wgsl", source);
+    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program, user, expand: 0.0, corners }));
+    program
+}
+
+/// The shipped glass shader, now an item: it must compile against the host preamble, read the
+/// backdrop through the mip chain, and keep its rounded coverage. The node sits on a red field and
+/// carries a 12 px corner; the centre is red (the backdrop), and a point just outside the rounded
+/// corner is untouched red — no glass, no hole.
+#[test]
+fn the_migrated_glass_material_paints_its_rounded_node_only() {
+    let (doc, page) = backdrop();
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/wgsl/glass_item.wgsl")).expect("glass.wgsl ships");
+    let mut user = [0.0f32; 16];
+    user[0] = -45.0; // light angle
+    user[1] = 0.8;   // light intensity
+    user[2] = 0.8;   // refraction
+    user[3] = 20.0;  // depth, document px
+    user[4] = 0.5;   // dispersion
+    user[5] = 4.0;   // frost, document px
+    user[6] = 0.0;   // splay
+    material_item_with_corners(&mut scene, [1.0, 0.0, 0.0, 1.0, 50.0, 20.0], [100.0, 60.0], &source, user, [12.0; 4]);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("glass material item");
+    let w = viewport().width as usize;
+    let centre = at(frame.as_slice(), 100, 50, w);
+    let outside = at(frame.as_slice(), 100, 10, w);
+    let corner = at(frame.as_slice(), 52, 22, w);
+    eprintln!("centre {centre:?} outside {outside:?} corner {corner:?}");
+
+    assert!(centre[0] > 150, "the pane's centre did not read the red backdrop: {centre:?}");
+    assert!(centre[2] < 120, "the pane invented a blue tint: {centre:?}");
+    assert_eq!(outside, [255, 0, 0, 255], "glass painted outside its node: {outside:?}");
+    assert_eq!(corner, [255, 0, 0, 255], "glass painted outside the rounded corner: {corner:?}");
+}
+
+/// The real glass card, drawn twice: once through the old `Item::Glass` pane and once through the
+/// shipped `glass.wgsl` as an item. The item path must replace the old pane, read the same backdrop
+/// and stay within the same rounded box.
+#[test]
+fn the_item_glass_matches_the_old_glass_pane_on_the_real_card() {
+    use figcraft_gpu::doc_scene;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bytes = std::fs::read(root.join("examples/glass-and-vectors.figcraft")).expect("read");
+    let mut loaded = figcraft_format::load_bytes_with_versions(&bytes).expect("decode");
+    let doc = &mut loaded.doc;
+    let page = doc.pages[0];
+    let view = Viewport { origin: (0.0, 0.0), scale: 0.5, width: 1040, height: 380 };
+    let glass_id = doc
+        .ids()
+        .find(|id| {
+            doc.node(*id).is_some_and(|n| {
+                n.effects
+                    .iter()
+                    .any(|e| e.visible && matches!(e.kind, figcraft_doc::EffectKind::Glass(_)))
+            })
+        })
+        .expect("the example has a glass pane");
+    let source = std::fs::read_to_string(root.join("assets/wgsl/glass_item.wgsl")).expect("glass.wgsl");
+    let mut materials = doc_scene::Materials::new();
+    materials.add(glass_id, "assets/wgsl/glass.wgsl", source);
+
+    let old = doc_scene::build(doc, page, &view);
+    let new = doc_scene::build_with(doc, page, &view, &materials);
+    assert!(old.is_supported(), "old: {:?}", old.unsupported_features());
+    assert!(new.is_supported(), "new: {:?}", new.unsupported_features());
+    assert_eq!(old.glass_count(), 1);
+    assert_eq!(new.glass_count(), 0, "the old pane was not replaced");
+    assert_eq!(new.material_nodes(), vec![glass_id]);
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let old_image = renderer.render(&old).expect("old glass");
+    let new_image = renderer.render(&new).expect("item glass");
+    let tolerance = figcraft_gpu::diff::Tolerance { per_channel: 40, max_bad_ratio: 0.25 };
+    let report = figcraft_gpu::diff::compare(&old_image, &new_image, tolerance).expect("same size");
+    eprintln!("item glass vs old pane: {}", report.summary());
+    assert!(report.passes(tolerance), "the item glass differs: {}", report.summary());
+}
+
 #[test]
 fn a_material_draws_inside_its_node_and_leaves_the_frame_alone() {
     let (doc, page) = backdrop();

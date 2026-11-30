@@ -558,6 +558,52 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // and the shadow is part of that frame. Only a node whose silhouette is exactly its SDF box
     // can cast one in GPU.
     let shape = if sized { sdf_shape(n, &m, w, h) } else { None };
+    // The item material is the node's own surface. `glass` is special in one way: it must read the
+    // frame *before* the node's fill, so it is pushed before the fills; every other material paints
+    // over the fill and is pushed after it. Build the item once here and choose where to push it.
+    let material_is_glass = materials.get(id).map(|(_, source, _)| source.contains("@fx id glass")).unwrap_or(false);
+    let mut material_node = if let Some((key, source, user)) = materials.get(id) {
+        // Things the item cannot honour yet. Each is a real difference from the CPU, so the frame
+        // asks for the CPU instead of drawing a version that is quietly wrong.
+        let reason = if !sized {
+            Some("has no box".to_string())
+        } else if container && !material_is_glass {
+            Some("is a container".to_string())
+        } else if leaf_layer {
+            Some("is faded by its own opacity".to_string())
+        } else if inner.has_radii() && !material_is_glass {
+            // A plain rectangle clip is a scissor on the item's own quad; rounded corners are not,
+            // and a softly-rounded edge is worse than asking for the CPU. Glass is the exception:
+            // its own analytic SDF is the rounded shape, and the old `Item::Glass` ignored a
+            // rounded clip for the same reason.
+            Some("is clipped by a rounded frame".to_string())
+        } else {
+            None
+        };
+        match reason {
+            Some(why) => {
+                scene.unsupported("material", format!("`{}` {why}", n.name));
+                None
+            }
+            None => {
+                let program = scene.material(key.to_string(), source.to_string());
+                // 文本的 `width/height` 是**排版容器**（frame 给的那个框），不是文本自己占的盒。
+                // 材质画的是这个节点，所以按排版结果取盒，并把排版基线的位移并进矩阵。
+                let (mw, mh, mm) = material_box(n, m);
+                Some(crate::scene::MaterialNode {
+                    mat: crate::scene::matrix(mm),
+                    size: [mw as f32, mh as f32],
+                    clip: inner,
+                    program,
+                    user,
+                    expand: material_expand(&source, &user),
+                    corners: n.corners.radii.map(|r| r as f32),
+                })
+            }
+        }
+    } else {
+        None
+    };
     // A boolean's rendered layer is its folded path, which the shadow pass cannot instance as an
     // SDF. Its box silhouette is the cheap stand-in (the CPU folds the path; a boolean shadow is
     // close to its bounds for the soft radii used by cards); drops from true path content still
@@ -565,7 +611,9 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     let shadow_shape = shape.or_else(|| matches!(n.kind, NodeKind::BooleanOp { .. }).then_some(ShapeKind::RoundedRect { radii: [0.0; 4] }));
     emit_shadow_layer(n, &drop_shadows, shadow_shape, m, w, h, scale, clip, false, scene.width, scene.height, scene);
     backdrop(n, &backdrops, &layer_blurs, shape, clip, m, w, h, scale, scene);
-    glass(n, &glasses, shape, clip, m, w, h, scale, scene);
+    if !material_is_glass {
+        glass(n, &glasses, shape, clip, m, w, h, scale, scene);
+    }
     let blurred = layer_blur(n, &layer_blurs, shape, clip, m, w, h, scale, scene.width, scene.height, scene);
 
     // A texture replaces the layer's pixels with whole-pixel-scattered copies of the fill. Only a
@@ -578,10 +626,19 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     };
     let textured = texture_node.is_some();
 
+    // Glass reads the frame below the pane, not the pane's own fill. Pushing it here (before the
+    // fill, exactly where the old `Item::Glass` sat) keeps the backdrop free of the node's fill;
+    // the fill then tints the glass by drawing over it, as it always did.
+    if material_is_glass {
+        if let Some(node) = material_node.take() {
+            scene.push_material(node);
+        }
+    }
+
     // Fills: the SDF when the box is one of its primitives, the CPU's own outline tessellated
     // otherwise (vectors, booleans, lines, and boxes the SDF cannot express exactly). Text paints
     // glyph outlines instead of its box. A blurred layer already paints the fill, so it replaces it.
-    if sized && !blurred && !textured {
+    if sized && !blurred && !textured && !material_is_glass {
         if let NodeKind::Text(_) = n.kind {
             emit_text(n, m, clip, node_opacity, scene);
         } else if let Some(shape) = shape {
@@ -608,43 +665,13 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
         scene.unsupported("effect", format!("`{}` carries a texture effect this build cannot draw", n.name));
     }
 
-    // An external material is the node's own surface: it paints over the fills it is applied to and
-    // under the inner shadow, the children and the stroke. It reads the frame as it stands, so the
-    // node's own pixels are already under it — the material replaces them by painting on top, and
-    // nothing below or behind the node was ever removed.
-    if let Some((key, source, user)) = materials.get(id) {
-        // Things the item cannot honour yet. Each is a real difference from the CPU, so the frame
-        // asks for the CPU instead of drawing a version that is quietly wrong.
-        let reason = if !sized {
-            Some("has no box".to_string())
-        } else if container {
-            Some("is a container".to_string())
-        } else if leaf_layer {
-            Some("is faded by its own opacity".to_string())
-        } else if inner.has_radii() {
-            // A plain rectangle clip is a scissor on the item's own quad; rounded corners are not,
-            // and a softly-rounded edge is worse than asking for the CPU.
-            Some("is clipped by a rounded frame".to_string())
-        } else {
-            None
-        };
-        match reason {
-            Some(why) => scene.unsupported("material", format!("`{}` {why}", n.name)),
-            None => {
-                let program = scene.material(key.to_string(), source.to_string());
-                // 文本的 `width/height` 是**排版容器**（frame 给的那个框），不是文本自己占的盒。
-                // 材质画的是这个节点，所以按排版结果取盒，并把排版基线的位移并进矩阵。
-                let (mw, mh, mm) = material_box(n, m);
-                scene.push_material(crate::scene::MaterialNode {
-                    mat: crate::scene::matrix(mm),
-                    size: [mw as f32, mh as f32],
-                    clip: inner,
-                    program,
-                    user,
-                    expand: material_expand(&source, &user),
-                    corners: n.corners.radii.map(|r| r as f32),
-                });
-            }
+    // Every other material paints over the node's fill and under the inner shadow, the children and
+    // the stroke. It reads the frame as it stands, so the node's own pixels are already under it —
+    // the material replaces them by painting on top, and nothing below or behind the node was ever
+    // removed. Glass took the other branch above, before the fill.
+    if !material_is_glass {
+        if let Some(node) = material_node {
+            scene.push_material(node);
         }
     }
 
