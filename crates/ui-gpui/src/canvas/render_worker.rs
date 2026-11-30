@@ -1992,7 +1992,8 @@ fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Ma
         if source.contains("@group(") {
             continue;
         }
-        out.add(id, binding.path, source);
+        let user = crate::wgsl_material::item_user_block(&binding);
+        out.add_with_user(id, binding.path, source, user);
     }
     out
 }

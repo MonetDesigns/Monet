@@ -2785,6 +2785,10 @@ struct HostBlock {
     c2: vec4<f32>,      // bottom-right
     c3: vec4<f32>,      // bottom-left
     params: vec4<f32>,  // xy = node size in device px, zw = 1 / frame size
+    user0: vec4<f32>,   // the material's own controls, in `@fx param` declaration order
+    user1: vec4<f32>,
+    user2: vec4<f32>,
+    user3: vec4<f32>,
 };
 
 @group(0) @binding(0) var sceneTex: texture_2d<f32>;
@@ -2888,12 +2892,16 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         // scales with the length of its column. A material measures its own features against this,
         // not against a document-space box that means nothing at 256×.
         let (dw, dh) = (sw * (a * a + b * b).sqrt(), sh * (c * c + d * d).sqrt());
-        let values: [f32; 20] = [
+        let values: [f32; 36] = [
             tl[0], tl[1], 0.0, 0.0, //
             tr[0], tr[1], 1.0, 0.0, //
             br[0], br[1], 1.0, 1.0, //
             bl[0], bl[1], 0.0, 1.0, //
             dw, dh, 1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32,
+            plan.user[0], plan.user[1], plan.user[2], plan.user[3],
+            plan.user[4], plan.user[5], plan.user[6], plan.user[7],
+            plan.user[8], plan.user[9], plan.user[10], plan.user[11],
+            plan.user[12], plan.user[13], plan.user[14], plan.user[15],
         ];
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material host"),

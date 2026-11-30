@@ -1,3 +1,4 @@
+// 冻结（2026-11-30）：走旧的整页 overlay 通道，不要再改它。R4 会把它重写成 item 契约材质（判据：文件里不再自带 binding）。
 // FigCraft — 画布网格 / 画板布局网格（外置 WGSL，覆盖层 pass）。
 //
 // 这不是「材质」，是**覆盖层**：由编辑器在自己的 overlay pass 里直接 composite_steps 驱动

@@ -1,3 +1,4 @@
+// 冻结（2026-11-30）：走旧的整页 overlay 通道，不要再改它。R4 会把它重写成 item 契约材质（判据：文件里不再自带 binding）。
 // FigCraft — 图层模糊（外置 WGSL，contract v2）。
 //
 // 对照 Figma：layer blur 没有单独的片元——图层先渲进 tile，再走

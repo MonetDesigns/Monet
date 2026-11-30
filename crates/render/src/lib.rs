@@ -3,6 +3,10 @@
 //! [`render_view`] draws a page region at any zoom into a premultiplied RGBA pixmap (the canvas);
 //! [`render_node`] rasterises one node for export at a scale. Everything is CPU (tiny-skia) so it
 //! runs identically on desktop, in tests and in the browser.
+//!
+//! **冻结（2026-11-30）**：这条 CPU 管线不再演进。它现在只做两件事——GPU 画不忠实的帧整帧回落、
+//! 以及它自己的正确性基线（parity 的另一半）。计划里它会被**弃用**（GPU 全覆盖之后），所以在那之前
+//! 不要在这里加新效果、不要为性能改它；要改的是 `crates/gpu`。
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod backdrop;

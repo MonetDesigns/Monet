@@ -500,6 +500,10 @@ pub struct MaterialNode {
     pub clip: Clip,
     /// Index into [`Scene::materials`].
     pub program: u32,
+    /// 这份材质自己的控件值，**按 `@fx param` 的声明顺序**、每四个装一个 `vec4`，材质在
+    /// `host.user0..user3` 里读。装的是界面上的原始值（滑杆读到的那个数），缩放（`v/100` 之类）
+    /// 由材质自己写——item 契约不猜任何材质的量纲。
+    pub user: [f32; 16],
 }
 
 /// One material program a scene draws. `source` is the material's own WGSL; the host adds the

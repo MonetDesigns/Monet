@@ -1,3 +1,4 @@
+// 冻结（2026-11-30）：走旧的整页 overlay 通道，不要再改它。R4 会把它重写成 item 契约材质（判据：文件里不再自带 binding）。
 // FigCraft — liquid glass / rounded-rect glass.
 //
 // The shading maths is a **line-for-line port of the engine's own CPU glass**

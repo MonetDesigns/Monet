@@ -185,8 +185,22 @@ pub fn pack_node_uniforms(binding: &WgslMaterialBinding, exports: &fx::EngineExp
     (id, u, frost)
 }
 
-/// One discoverable shader in the fixed directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The material's control values in `@fx param` **declaration order**, packed for the item
+/// contract's `host.user0..user3` (see `figcraft_gpu::scene::MaterialNode::user`).
+///
+/// Values are the raw numbers the panel shows: a shader that declares `@fx param u.blur ... 12`
+/// reads `12`, and applies its own scale. Host controls are skipped — the host consumes those, they
+/// are not the material's inputs. A binding saved before a control existed falls back to that
+/// control's declared default, so an old document keeps rendering with sensible numbers.
+pub fn item_user_block(binding: &WgslMaterialBinding) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for (i, spec) in params_for(&binding.path).into_iter().filter(|p| !p.host).take(16).enumerate() {
+        out[i] = binding.params.get(&spec.field).copied().unwrap_or(spec.default) as f32;
+    }
+    out
+}
+
+/// One discoverable shader in the fixed directory.#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WgslFile {
     /// Display name (file stem, or file name when stems collide).
     pub name: String,
@@ -282,6 +296,21 @@ pub fn scan_dir(dir: &Path) -> Vec<WgslFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_user_block_follows_declaration_order_and_skips_hosts() {
+        let tmp = std::env::temp_dir().join(format!("figcraft_wgsl_user_{}.wgsl", std::process::id()));
+        std::fs::write(&tmp, SHADER).unwrap();
+        let mut b = binding_for(&tmp.to_string_lossy());
+        b.params.insert("U.gain".into(), 80.0);
+        let block = item_user_block(&b);
+        let _ = std::fs::remove_file(&tmp);
+        // `U.gain` is the only non-host control: first slot, raw value, not the mapped 0.8.
+        assert_eq!(block[0], 80.0, "controls land in declaration order, raw");
+        assert_eq!(block[1], 0.0, "unused slots are zero");
+        // The host control (`U.frost`) has no slot at all, so a shader that also declares host
+        // controls still sees its own controls from slot 0.
+    }
 
     #[test]
     fn binding_round_trips_through_json() {

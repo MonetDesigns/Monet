@@ -1,3 +1,4 @@
+// 冻结（2026-11-30）：走旧的整页 overlay 通道，不要再改它。R4 会把它重写成 item 契约材质（判据：文件里不再自带 binding）。
 // FigCraft — 投影 / 内阴影（外置 WGSL，contract v2「整层效果」通道）。
 //
 // 对照图：Figma 画布引擎 `compiled_wasm.wasm`（126.11.11 构建）里的三条阴影路径。

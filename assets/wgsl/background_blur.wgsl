@@ -1,3 +1,4 @@
+// 冻结（2026-11-30）：走旧的整页 overlay 通道，不要再改它。R4 会把它重写成 item 契约材质（判据：文件里不再自带 binding）。
 // FigCraft — 背景模糊（外置 WGSL）。这个文件在**当前** contract 下就能直接跑：
 // 只读 backdrop + fields，输出画在内容之下，正好是 `MASK_BACKGROUND_BLUR_TILE` 的位置。
 //

@@ -45,8 +45,12 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 "#;
 
 fn material_item(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str) -> u32 {
+    material_item_with_user(scene, mat, size, source, [0.0; 16])
+}
+
+fn material_item_with_user(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str, user: [f32; 16]) -> u32 {
     let program = scene.material("test/ramp.wgsl", source);
-    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program }));
+    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program, user }));
     program
 }
 
@@ -274,4 +278,35 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let expected = renderer.render(&plain).expect("backdrop");
     let actual = renderer.render(&with).expect("a refused material is not a render failure");
     assert_eq!(expected.as_slice(), actual.as_slice(), "a refused material changed the frame");
+}
+
+/// 材质自己的控件值走 `host.user0..user3`，按 `@fx param` 的声明顺序装、装原始界面值。
+/// 这里放三个值进前三格，片元把它们直接当 rgb 输出：通道写错一格，颜色就不对。
+#[test]
+fn a_material_reads_its_own_controls_from_the_host_block() {
+    const SHOWS_USER: &str = r#"
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(host.user0.x, host.user0.y, host.user0.z, 1.0);
+}
+"#;
+    let (doc, page) = backdrop();
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let mut user = [0.0f32; 16];
+    user[0] = 0.25;
+    user[1] = 0.5;
+    user[2] = 0.75;
+    material_item_with_user(&mut scene, [1.0, 0.0, 0.0, 1.0, 50.0, 20.0], [100.0, 60.0], SHOWS_USER, user);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("material with controls");
+    let px = at(frame.as_slice(), 100, 50, viewport().width as usize);
+    eprintln!("user pixel {px:?}");
+    assert!((i32::from(px[0]) - 64).abs() <= 2, "user0.x is not 0.25: {px:?}");
+    assert!((i32::from(px[1]) - 128).abs() <= 2, "user0.y is not 0.5: {px:?}");
+    assert!((i32::from(px[2]) - 191).abs() <= 2, "user0.z is not 0.75: {px:?}");
 }

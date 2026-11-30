@@ -44,7 +44,7 @@ const MAX_DEPTH: usize = 256;
 /// channels cannot both paint it.
 #[derive(Clone, Debug, Default)]
 pub struct Materials {
-    entries: Vec<(NodeId, String, String)>,
+    entries: Vec<(NodeId, String, String, [f32; 16])>,
 }
 
 impl Materials {
@@ -54,7 +54,12 @@ impl Materials {
 
     /// `key` identifies the compiled program (the file path); `source` is what is on disk now.
     pub fn add(&mut self, node: NodeId, key: impl Into<String>, source: impl Into<String>) {
-        self.entries.push((node, key.into(), source.into()));
+        self.add_with_user(node, key, source, [0.0; 16]);
+    }
+
+    /// Same, plus the node's control values (see [`MaterialNode::user`] for the packing rule).
+    pub fn add_with_user(&mut self, node: NodeId, key: impl Into<String>, source: impl Into<String>, user: [f32; 16]) {
+        self.entries.push((node, key.into(), source.into(), user));
     }
 
     pub fn len(&self) -> usize {
@@ -67,11 +72,11 @@ impl Materials {
 
     /// Whether `node` is one of the nodes this build was told to draw as an item.
     pub fn has(&self, node: NodeId) -> bool {
-        self.entries.iter().any(|(id, _, _)| *id == node)
+        self.entries.iter().any(|(id, _, _, _)| *id == node)
     }
 
-    fn get(&self, node: NodeId) -> Option<(&str, &str)> {
-        self.entries.iter().find(|(id, _, _)| *id == node).map(|(_, key, source)| (key.as_str(), source.as_str()))
+    fn get(&self, node: NodeId) -> Option<(&str, &str, [f32; 16])> {
+        self.entries.iter().find(|(id, _, _, _)| *id == node).map(|(_, key, source, user)| (key.as_str(), source.as_str(), *user))
     }
 }
 
@@ -607,7 +612,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // under the inner shadow, the children and the stroke. It reads the frame as it stands, so the
     // node's own pixels are already under it — the material replaces them by painting on top, and
     // nothing below or behind the node was ever removed.
-    if let Some((key, source)) = materials.get(id) {
+    if let Some((key, source, user)) = materials.get(id) {
         // Things the item cannot honour yet. Each is a real difference from the CPU, so the frame
         // asks for the CPU instead of drawing a version that is quietly wrong.
         let reason = if !sized {
@@ -627,7 +632,7 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
             Some(why) => scene.unsupported("material", format!("`{}` {why}", n.name)),
             None => {
                 let program = scene.material(key.to_string(), source.to_string());
-                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(m), size: [w as f32, h as f32], clip: inner, program });
+                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(m), size: [w as f32, h as f32], clip: inner, program, user });
             }
         }
     }
