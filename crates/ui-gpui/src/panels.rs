@@ -748,6 +748,9 @@ pub(crate) struct RightFields {
     /// Local styles 列表的拖动排序状态（egui `ListDrag::in_order` + `drop_move` → `style.move`）：
     /// 渲染期写入每行的落点表，事件期解析插入缝。
     local_styles_ui: std::rc::Rc<std::cell::RefCell<crate::panels::right::sections::LocalStyleUi>>,
+    /// 变体属性的拖动排序状态（Figma 拖动把手 / 上游 `ListDrag` + `editProperty {index}`）。
+    /// `None` = 没在拖；`Some` 时每帧按落点画 2 pt 插入线。
+    variant_prop_drag: std::rc::Rc<std::cell::RefCell<Option<crate::panels::right::component::VariantPropDragState>>>,
     /// Local styles 列表的 Tab 焦点句柄（键盘导航 / a11y）。
     local_style_focus: gpui::FocusHandle,
     /// A3: the Comments panel's local state (filter / sort / search / open thread).
@@ -1450,6 +1453,7 @@ impl RightFields {
             local_style_rename_input: std::rc::Rc::new(std::cell::RefCell::new(None)),
             local_style_folded: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new())),
             local_styles_ui: std::rc::Rc::new(std::cell::RefCell::new(crate::panels::right::sections::LocalStyleUi::default())),
+        variant_prop_drag: std::rc::Rc::new(std::cell::RefCell::new(None)),
             local_style_focus: cx.focus_handle(),
             comment_ui: std::rc::Rc::new(std::cell::RefCell::new(crate::comments::CommentUi::default())),
             new_note_focus: std::rc::Rc::new(std::cell::RefCell::new(None)),
