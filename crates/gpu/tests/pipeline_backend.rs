@@ -237,6 +237,95 @@ fn a_tiled_frame_with_baked_effects_matches_the_whole_frame() {
 }
 
 #[test]
+fn a_real_document_tiles_at_one_four_sixteen_and_256_x() {
+    let mut doc = Document::new("tile-scan");
+    let page = doc.pages[0];
+    for i in 0..24 {
+        let node = doc.create(page, NodeKind::Rectangle, &format!("Shape {i}"), 20.0 + (i % 6) as f64 * 150.0, 20.0 + (i / 6) as f64 * 150.0, 120.0, 90.0).expect("shape");
+        if let Ok(node) = doc.get_mut(node) {
+            node.fills = vec![Paint::solid(Color::new((i % 5) as f32 / 5.0, 0.4, 0.7, 1.0))];
+        }
+    }
+    let doc = Arc::new(doc);
+    let center = (500.0, 300.0);
+    let Some(mut backend) = GpuBackend::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    // 1x/4x/16x scan a normal viewport at increasing tiling pressure. 256x scans an 8×8 page-pixel
+    // window at 256 device pixels per unit (2048²), i.e. 16×16 128-px tiles.
+    for (scale, width, height) in [(1.0, 320u32, 240u32), (4.0, 320, 240), (16.0, 320, 240), (256.0, 2048, 2048)] {
+        let origin = (center.0 - f64::from(width) * 0.5 / scale, center.1 - f64::from(height) * 0.5 / scale);
+        let mut request = RenderRequest::canvas(doc.clone(), page, ViewSpec::new(origin, scale, width, height));
+        let whole = backend.render(&request).expect("whole frame");
+        request.tiles = TilePolicy::Tiled(TileConfig { side: 128, bleed: 32, max_tiles: 256 });
+        let tiled = backend.render(&request).expect("tiled frame");
+        assert_eq!(tiled.image, whole.image, "a real document may not seam at {scale}x: {}", diff_summary(&whole.image, &tiled.image));
+        assert_eq!(tiled.stats.submits, 1);
+        if scale == 256.0 {
+            assert_eq!((tiled.stats.tiles_total, tiled.tiles.len()), (256, 256));
+        }
+    }
+}
+
+#[test]
+fn a_pan_reuses_cached_full_tiles() {
+    let mut doc = Document::new("tile-cache-pan");
+    let page = doc.pages[0];
+    let node = doc.create(page, NodeKind::Rectangle, "Band", 400.0, 100.0, 300.0, 200.0).expect("band");
+    if let Ok(node) = doc.get_mut(node) {
+        node.fills = vec![Paint::solid(Color::new(0.2, 0.5, 0.8, 1.0))];
+    }
+    let doc = Arc::new(doc);
+    let Some(mut backend) = GpuBackend::shared() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let mut request = RenderRequest::canvas(doc, page, ViewSpec::new((0.0, 0.0), 1.0, 1024, 512));
+    request.tiles = TilePolicy::Tiled(TileConfig { side: 512, bleed: 32, max_tiles: 16 });
+    let first = backend.render(&request).expect("first frame");
+    assert_eq!((first.stats.tiles_total, first.stats.tiles_cached, first.stats.tiles_drawn), (2, 0, 2));
+    // Pan one whole document tile. The left tile is the same document tile as the first frame's
+    // right tile, so it must be served from the cache and land at target x=0.
+    request.view = ViewSpec::new((512.0, 0.0), 1.0, 1024, 512);
+    let second = backend.render(&request).expect("panned frame");
+    assert_eq!((second.stats.tiles_total, second.stats.tiles_cached, second.stats.tiles_drawn), (2, 1, 1));
+    assert_eq!(second.stats.submits, 1);
+    for row in 0..512usize {
+        let dst = row * 1024 * 4;
+        assert_eq!(&second.image.data[dst..dst + 512 * 4], &first.image.data[dst + 512 * 4..dst + 1024 * 4], "row {row}");
+    }
+}
+
+#[test]
+fn text_glyphs_survive_four_x_tiling() {
+    let Some(family) = ["Inter", "Segoe UI", "Arial"].into_iter().find(|f| figcraft_text::find_face(f, "Regular").is_some()) else {
+        eprintln!("SKIP: no text font is installed here");
+        return;
+    };
+    let mut doc = Document::new("text-tiles");
+    let page = doc.pages[0];
+    let mut data = figcraft_doc::TextData::new("Hi Monet");
+    data.style.font_size = 40.0;
+    data.style.font_family = family.into();
+    let text = doc.create(page, NodeKind::Text(data), "Hello", 12.0, 20.0, 300.0, 60.0).expect("text");
+    if let Ok(node) = doc.get_mut(text) {
+        node.fills = vec![Paint::solid(Color::new(0.05, 0.05, 0.05, 1.0))];
+    }
+    let doc = Arc::new(doc);
+    let Some(mut backend) = GpuBackend::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let mut request = RenderRequest::canvas(doc, page, ViewSpec::new((0.0, 0.0), 4.0, 480, 320));
+    let whole = backend.render(&request).expect("whole text frame");
+    request.tiles = TilePolicy::Tiled(TileConfig { side: 128, bleed: 32, max_tiles: 64 });
+    let tiled = backend.render(&request).expect("tiled text frame");
+    assert_eq!(tiled.image, whole.image, "4x glyph edges may not seam between tiles: {}", diff_summary(&whole.image, &tiled.image));
+    assert_eq!(tiled.stats.submits, 1);
+}
+
+#[test]
 fn a_real_document_tiles_to_the_same_pixels() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/glass-and-vectors.figcraft");
     let bytes = std::fs::read(&path).expect("the glass example is in the tree");

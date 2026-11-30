@@ -29,6 +29,7 @@ pub mod doc_scene;
 pub mod geometry;
 pub mod prefs;
 pub mod scene;
+pub mod tile_cache;
 
 #[cfg(feature = "wgpu")]
 pub mod manifest;

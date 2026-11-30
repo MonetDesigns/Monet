@@ -100,4 +100,35 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, RenderError::TooManyTiles { .. }));
     }
+
+    #[test]
+    fn an_anchored_plan_keeps_document_tiles_when_the_view_pans() {
+        let policy = TilePolicy::Tiled(TileConfig { side: 512, bleed: 32, max_tiles: 16 });
+        let first = TilePlan::new_anchored(1024, 512, policy, 7, figcraft_doc::NodeId(1), 3, 1.0, (0.0, 0.0), 0, 0).unwrap();
+        let panned = TilePlan::new_anchored(1024, 512, policy, 7, figcraft_doc::NodeId(1), 3, 1.0, (512.0, 0.0), 0, 0).unwrap();
+        assert!(first.anchored && panned.anchored);
+        assert_eq!(first.tiles.iter().map(|tile| tile.doc_x).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(panned.tiles.iter().map(|tile| tile.doc_x).collect::<Vec<_>>(), vec![1, 2]);
+        // The shared document tile lands at a new target position, which is exactly what the cache
+        // reuses: the key ignores `x`, the pixels move.
+        assert_eq!((panned.tiles[0].doc_x, panned.tiles[0].x), (1, 0));
+    }
+
+    #[test]
+    fn a_fractional_device_origin_falls_back_to_the_target_grid() {
+        let policy = TilePolicy::Tiled(TileConfig { side: 512, bleed: 32, max_tiles: 16 });
+        let plan = TilePlan::new_anchored(1024, 512, policy, 0, figcraft_doc::NodeId(1), 0, 1.0, (0.5, 0.0), 0, 0).unwrap();
+        assert!(!plan.anchored, "an integer crop cannot reproduce a half-pixel phase");
+        assert_eq!(plan.tiles[0].x, 0);
+    }
+
+    #[test]
+    fn an_anchored_plan_clips_the_edge_tile_and_only_full_tiles_are_cacheable() {
+        let policy = TilePolicy::Tiled(TileConfig { side: 512, bleed: 32, max_tiles: 16 });
+        let plan = TilePlan::new_anchored(700, 600, policy, 0, figcraft_doc::NodeId(1), 0, 1.0, (0.0, 0.0), 0, 0).unwrap();
+        assert_eq!(plan.tiles[0].clip_w, 512);
+        assert!(plan.tiles[0].is_full());
+        assert_eq!(plan.tiles[1].clip_w, 188);
+        assert!(!plan.tiles[1].is_full());
+    }
 }

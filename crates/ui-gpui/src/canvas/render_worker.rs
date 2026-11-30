@@ -43,6 +43,9 @@ pub struct Job {
     pub doc: Arc<Document>,
     pub page: NodeId,
     pub view: View,
+    /// The canvas's document-space render units for this frame. `run_gpu` uses their count/side to
+    /// choose the tiled executor; empty (preview/drag/test jobs) keeps the whole-frame path.
+    pub units: Vec<super::tiles::UnitKey>,
     pub outline: bool,
     pub outline_extras: figcraft_render::Outline,
     pub outlined: Vec<NodeId>,
@@ -1547,6 +1550,7 @@ pub(super) fn view_job(doc: Arc<Document>, page: NodeId, view: View, bands: &[fi
         doc,
         page,
         view,
+        units: Vec::new(),
         outline: false,
         outline_extras: figcraft_render::Outline::default(),
         outlined: Vec::new(),
@@ -1647,6 +1651,7 @@ fn build_overview(job: &Job, retained: &mut Retained, mats: &mut Materials) -> O
         doc: job.doc.clone(),
         page: job.page,
         view,
+        units: Vec::new(),
         outline: false,
         outline_extras: figcraft_render::Outline::default(),
         outlined: Vec::new(),
@@ -1682,6 +1687,7 @@ fn build_overview(job: &Job, retained: &mut Retained) -> Option<Overview> {
         doc: job.doc.clone(),
         page: job.page,
         view,
+        units: Vec::new(),
         outline: false,
         outline_extras: figcraft_render::Outline::default(),
         outlined: Vec::new(),
@@ -2066,15 +2072,41 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     let t0 = std::time::Instant::now();
     // This is the backend-neutral entry, not a second scene builder: the canvas and the export /
     // preview paths now agree on `RenderRequest` and on the backend's own Unsupported boundary.
-    let request = figcraft_pipeline::RenderRequest::canvas(
+    let mut request = figcraft_pipeline::RenderRequest::canvas(
         job.doc.clone(),
         job.page,
         figcraft_pipeline::ViewSpec::new(view.origin, view.scale, view.width, view.height),
     );
+    // R3a: the canvas has already enumerated the document-space units. Use the same 512 px grid;
+    // a page with a frame-reading effect (glass/backdrop) is retried whole below, because tiling
+    // cannot reproduce a reach wider than the bleed.
+    if job.units.len() > 1 {
+        let side = job.units.first().map(|unit| unit.side).unwrap_or(super::tiles::TILE_SIDE);
+        request.tiles = figcraft_pipeline::TilePolicy::Tiled(figcraft_pipeline::TileConfig {
+            side,
+            bleed: 32,
+            max_tiles: super::tiles::MAX_TILES as u32,
+        });
+    }
     let materials = served_materials(&job.doc, job.page);
     let mut backend = figcraft_gpu::pipeline_backend::GpuBackend::shared()?;
     let output = match backend.render_with_materials(&request, &materials) {
         Ok(output) => output,
+        Err(error) if request.tiles != figcraft_pipeline::TilePolicy::Whole => {
+            if render_log() {
+                eprintln!("[render] {}x{} tiled gpu declined ({error:?}); retrying whole", view.width, view.height);
+            }
+            request.tiles = figcraft_pipeline::TilePolicy::Whole;
+            match backend.render_with_materials(&request, &materials) {
+                Ok(output) => output,
+                Err(error) => {
+                    if render_log() {
+                        eprintln!("[render] {}x{} gpu backend declined: {error:?}", view.width, view.height);
+                    }
+                    return None;
+                }
+            }
+        }
         Err(error) => {
             // 拒绝了就要说为什么：这一帧会整帧让回 CPU，日志里只看到「栅格」的时候，原因在这里。
             if render_log() {
@@ -2536,6 +2568,7 @@ mod async_refine_tests {
             doc: Arc::new(doc),
             page,
             view: View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 },
+            units: Vec::new(),
             outline: false,
             outline_extras: figcraft_render::Outline::default(),
             outlined: Vec::new(),
@@ -2679,6 +2712,7 @@ mod material_apply_tests {
             doc: std::sync::Arc::new(doc),
             page,
             view: View { origin: (0.0, 0.0), scale, width: side, height: side },
+            units: Vec::new(),
             outline: false,
             outline_extras: figcraft_render::Outline::default(),
             outlined: Vec::new(),
@@ -3041,6 +3075,7 @@ mod overscan_tests {
             doc: std::sync::Arc::new(doc),
             page,
             view: view.clone(),
+            units: Vec::new(),
             outline: false,
             outline_extras: figcraft_render::Outline::default(),
             outlined: Vec::new(),
