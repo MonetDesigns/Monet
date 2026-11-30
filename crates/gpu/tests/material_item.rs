@@ -310,3 +310,35 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     assert!((i32::from(px[1]) - 128).abs() <= 2, "user0.y is not 0.5: {px:?}");
     assert!((i32::from(px[2]) - 191).abs() <= 2, "user0.z is not 0.75: {px:?}");
 }
+
+/// 迁移后的 `noise.wgsl` 是 item 材质：它不自带 binding，控件从 `host.user0..user2` 来。
+/// 满密度、白色 mono 噪声把节点的像素推到纯白；节点框外一个像素都不能动。
+#[test]
+fn the_migrated_noise_material_paints_its_node_only() {
+    const NOISE: &str = include_str!("../../../assets/wgsl/noise.wgsl");
+    let (doc, page) = backdrop();
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let mut user = [0.0f32; 16];
+    user[0] = 1.0;   // kind: mono
+    user[1] = 40.0;  // size
+    user[2] = 100.0; // density 100%: the window keeps everything
+    user[3] = 0.0;   // seed
+    user[4] = 1.0;   // colour: white
+    user[5] = 1.0;
+    user[6] = 1.0;
+    user[7] = 1.0;
+    material_item_with_user(&mut scene, [1.0, 0.0, 0.0, 1.0, 50.0, 20.0], [100.0, 60.0], NOISE, user);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("noise material");
+    let w = viewport().width as usize;
+    let inside = at(frame.as_slice(), 100, 50, w);
+    let outside = at(frame.as_slice(), 20, 50, w);
+    eprintln!("inside {inside:?} outside {outside:?}");
+    assert!(inside[0] > 230 && inside[1] > 230 && inside[2] > 230, "the noise did not paint its node: {inside:?}");
+    assert_eq!(outside, [255, 0, 0, 255], "the noise bled outside its node: {outside:?}");
+}

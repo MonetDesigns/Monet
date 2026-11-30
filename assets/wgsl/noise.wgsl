@@ -1,54 +1,29 @@
-// 冻结（2026-11-30）：走旧的整页 overlay 通道，不要再改它。R4 会把它重写成 item 契约材质（判据：文件里不再自带 binding）。
-// FigCraft — 噪点/纹理（外置 WGSL，contract v2）。
+// FigCraft — 噪点/纹理（外置 WGSL，**item 契约**）。
 //
-// 这是 Figma `SHADER_SOURCE_NOISE_EFFECT_FRAGMENT` 的逐函数移植（GLSL → WGSL），
-// 不是「看着像」的重画：哈希、梯度噪声、三层 fbm、density 窗口、三种混合模式全部照抄。
+// 这是 Figma `SHADER_SOURCE_NOISE_EFFECT_FRAGMENT` 的逐函数移植（GLSL → WGSL），从旧的整页
+// overlay 通道迁到 item 契约：host 给四边形、`uv`、`px` 和节点下面那一帧（`sceneTex`），
+// 材质只写片元。控件值走 `host.user0..user2`，按下面 `@fx param` 的**声明顺序**装、装原始界面值。
 //
 // Figma 的做法（wasm 里的 uniform 名就是证据）：
 //   · 坐标 = tileToNodeSpace(uv) - nodeSpaceCenterPoint，再 × noiseSize（每轴频率）
-//     —— 所以噪点锚在节点中心、随文档缩放，不随屏幕缩放；
+//     —— 噪点锚在节点中心；
 //   · 值 = 3 层梯度噪声（改进 Perlin，双线性 + smoothstep 权重），每层 seed 由
 //     fract(sin(seed*91.3458 + octave*57.123 + 12.345)*43758.5453) 给出；
 //   · density 是一个**窗口**而不是阈值：
 //       lo = 10*(0.25 - d/4)（duo 的第二色用 0.75），hi = lo + 10*d（duo 用 5），b = v*10
 //       keep = step(lo,b) * (1 - step(hi,b))
-//     d=0 只留最亮的峰，d=100 全留 —— 所以 density 的量程是 0..100，不是 0..1；
-//   · type 0 = multi（RGB 三通道各自一份噪声 + 第四份做 alpha），
-//     type 1 = mono（0.213/0.715/0.072 亮度），type 2 = duo（两个互补窗口，两个颜色）；
-//   · alpha = density × color.a × 图层自身 alpha。
+//     d=0 只留最亮的峰，d=100 全留 —— density 的量程是 0..100，不是 0..1；
+//   · type 0 = multi（RGB 三通道各自一份噪声，第四份做 alpha），
+//     type 1 = mono（0.213/0.715/0.072 亮度），type 2 = duo（两个互补窗口，两个颜色）。
 //
-// 我们这边没有 tile 空间变换：region 与节点同轴，所以 `nodeSpaceCenterPoint` 直接取
-// 0.5 * nodeSizePx（旋转节点由 host 先把 region 转正）。
-//
-// 接线：content（预乘 + mip，只读 rgb 与 a）、fields（形状覆盖）、rect 不扩；
-//       输出整层 straight alpha，子树已烤进 content，不要再叠 `Step::Over`。
-
-struct Uniforms {
-    resolution     : vec2<f32>,
-    regionOriginPx : vec2<f32>,
-    nodeSizePx     : vec2<f32>,
-    kind           : f32,   // 0 multi / 1 mono / 2 duo
-    size           : f32,   // 文档 px —— 一个噪声单元的大小（Figma 存的是它的倒数）
-    density        : f32,   // 0..100
-    seed           : f32,
-    color_r        : f32,
-    color_g        : f32,
-    color_b        : f32,
-    color_a        : f32,
-    sec_r          : f32,
-    sec_g          : f32,
-    sec_b          : f32,
-    sec_a          : f32,
-    dpr            : f32,
-};
-
-@group(0) @binding(0) var content : texture_2d<f32>;
-@group(0) @binding(1) var samp    : sampler;
-@group(0) @binding(2) var<uniform> u : Uniforms;
+// item 契约下的一处**有意不同**：Figma 的噪声挂在文档坐标上，旧通道要靠 `regionOriginPx`
+// （tile 在文档里的位置）和 `dpr` 才还原得出来；item 通道只拿得到 `uv` 与设备像素，所以这里把
+// 噪声挂在 **uv 网格**上：`q = (uv - 0.5) * nodeSizePx / size`。缩放时图案跟着节点一起放大，
+// 不重掷、不爬——和 `item_grain.wgsl` 的颗粒同一个选择。代价是同一份图层在不同缩放下纹理
+// 粗细不同（不会错位，只是密度变了）。
 
 // @fx id noise
 // @fx label Noise
-// @fx stage layer
 // @fx param u.kind float 0 2 1 1 "Type (0 multi 1 mono 2 duo)"
 // @fx param u.size float 1 400 1 40 "Size"
 // @fx param u.density float 0 100 1 50 "Density"
@@ -62,29 +37,11 @@ struct Uniforms {
 // @fx param u.sec_b float 0 1 0.01 1 "Second B"
 // @fx param u.sec_a float 0 1 0.01 1 "Second A"
 
-struct VSOut {
-    @builtin(position) pos : vec4<f32>,
-    @location(0) uv : vec2<f32>,
-};
-
-@vertex
-fn vs(@builtin(vertex_index) vi : u32) -> VSOut {
-    var corners = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    var out : VSOut;
-    let xy = corners[vi];
-    out.pos = vec4<f32>(xy, 0.0, 1.0);
-    out.uv = vec2<f32>((xy.x + 1.0) * 0.5, (1.0 - xy.y) * 0.5);
-    return out;
-}
-
-fn texel_uv(uv : vec2<f32>) -> vec2<f32> {
-    let t = 0.5 / max(u.resolution, vec2<f32>(1.0, 1.0));
-    return clamp(uv, t, vec2<f32>(1.0, 1.0) - t);
-}
+/// 控件：user0 = (kind, size, density, seed)，user1 = 主色 rgba，user2 = 第二色 rgba。
+fn ctl_kind() -> f32 { return host.user0.x; }
+fn ctl_size() -> f32 { return max(host.user0.y, 0.5); }
+fn ctl_density() -> f32 { return host.user0.z; }
+fn ctl_seed() -> f32 { return host.user0.w; }
 
 /// Figma 的 `i()`：格点哈希。
 fn hash21(p : vec2<f32>) -> f32 {
@@ -150,7 +107,6 @@ fn fbm(s : i32, q : vec2<f32>) -> f32 {
 
 /// Figma 的 `d()`：density 窗口。
 fn density_window(v : f32, density : f32, inverted : bool, duo : bool) -> f32 {
-    // `u.density` is the user-facing 0..100 percent; the window formulas below use 0..1.
     let d = clamp(density, 0.0, 100.0) / 100.0;
     var lo : f32;
     if (inverted) {
@@ -158,64 +114,61 @@ fn density_window(v : f32, density : f32, inverted : bool, duo : bool) -> f32 {
     } else {
         lo = 10.0 * (0.25 - d / 4.0);
     }
-    // Multi and mono keep the whole 0..1 range at full density. Duo is two complementary
-    // halves, so each window stays 5 wide and the pair covers 0..1 without overlap.
+    // multi / mono 满密度时覆盖整个 0..1；duo 是两个互补的半窗，各宽 5。
     let hi = lo + 10.0 * select(d, d / 2.0, duo);
     let b = v * 10.0;
     return step(lo, b) * (1.0 - step(hi, b));
 }
 
-fn unpack(p : vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(p.rgb / max(p.a, 1e-5), p.a);
-}
-
 @fragment
-fn fs(in : VSOut) -> @location(0) vec4<f32> {
-    let frag = u.regionOriginPx + in.uv * max(u.resolution, vec2<f32>(1.0, 1.0));
-    let base = unpack(textureSampleLevel(content, samp, texel_uv(in.uv), 0.0));
+fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
+    // 节点自己已经画进这一帧（材质排在填充之后），所以 `back` 就是本层的像素。
+    let back = textureSample(sceneTex, sceneSamp, px * host.params.zw);
 
-    // 节点中心为原点、文档单位；Figma 的 noiseSize 是「每文档单位的频率」。
-    let p = (frag - 0.5 * u.nodeSizePx) / max(u.dpr, 1e-4);
-    let freq = 1.0 / max(u.size, 0.5);
-    let q = p * freq;
+    // 噪声锚在节点的 uv 网格上：图案跟着节点走，缩放只改变密度，不重掷。
+    let q = (uv - vec2<f32>(0.5, 0.5)) * max(host.params.xy, vec2<f32>(1.0, 1.0)) / ctl_size();
 
-    let s = i32(round(u.seed));
+    let s = i32(round(ctl_seed()));
     let n0 = (fbm(s + 0, q) + 1.0) * 0.5;
     let n1 = (fbm(s + 1, q) + 1.0) * 0.5;
     let n2 = (fbm(s + 2, q) + 1.0) * 0.5;
     let n3 = (fbm(s + 3, q) + 1.0) * 0.5;
 
-    let col = vec3<f32>(u.color_r, u.color_g, u.color_b);
-    let sec = vec3<f32>(u.sec_r, u.sec_g, u.sec_b);
+    let col = host.user1.rgb;
+    let col_a = host.user1.a;
+    let sec = host.user2.rgb;
+    let sec_a = host.user2.a;
 
     var noise_rgb = col;
     var amount = 0.0;   // 0..1，噪点在本层上的占比
 
-    let kind = i32(round(u.kind));
+    let kind = i32(round(ctl_kind()));
+    let density = ctl_density();
     if (kind == 0) {
         // multi：三个通道各自的噪声（2t-0.5，和图里一样，负值最终会被目标格式裁掉）。
         noise_rgb = clamp(vec3<f32>(2.0 * n0 - 0.5, 2.0 * n1 - 0.5, 2.0 * n2 - 0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-        amount = density_window(n3, u.density, false, false) * u.color_a;
+        amount = density_window(n3, density, false, false) * col_a;
     } else if (kind == 1) {
         // mono：亮度。
         let l = 0.213 * n0 + 0.715 * n1 + 0.072 * n2;
         noise_rgb = col;
-        amount = density_window(l, u.density, false, false) * u.color_a;
+        amount = density_window(l, density, false, false) * col_a;
     } else {
         // duo：互补的两个窗口，第二色优先。
         let l = 0.213 * n0 + 0.715 * n1 + 0.072 * n2;
-        let a1 = density_window(l, u.density, false, true);
+        let a1 = density_window(l, density, false, true);
         if (a1 >= 1.0) {
             noise_rgb = sec;
-            amount = u.sec_a;
+            amount = sec_a;
         } else {
             noise_rgb = col;
-            amount = density_window(l, u.density, true, true) * u.color_a;
+            amount = density_window(l, density, true, true) * col_a;
         }
     }
 
-    // Figma 的 noise 是层内的一道 paint：颜色按占比推上去，覆盖不变（a_n 已乘过 tile alpha）。
-    let k = clamp(amount, 0.0, 1.0);
-    let rgb = mix(base.rgb, noise_rgb, k);
-    return vec4<f32>(rgb, base.a);
+    // 噪点是层内的一道 paint：颜色按占比推上去，覆盖不变。乘 `back.a` 让圆角外的空处
+    // （节点自己那层是透明的）不长噪点——item 的四边形是节点的框，不是节点的形状。
+    let k = clamp(amount, 0.0, 1.0) * back.a;
+    let rgb = mix(back.rgb, noise_rgb * back.a + back.rgb * (1.0 - back.a), k);
+    return vec4<f32>(rgb, back.a);
 }

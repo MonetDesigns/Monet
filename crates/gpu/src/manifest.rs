@@ -236,7 +236,7 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         // The materials this app ships are the first real users of the manifest: if one of them
         // stops parsing, `reflect` is the thing that says so — not a wgpu validation panic.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/wgsl");
-        for name in ["glass.wgsl", "noise.wgsl", "grid.wgsl", "shadow.wgsl", "background_blur.wgsl", "layer_blur.wgsl"] {
+        for name in ["glass.wgsl", "grid.wgsl", "shadow.wgsl", "background_blur.wgsl", "layer_blur.wgsl"] {
             let path = root.join(name);
             let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let m = reflect(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -253,5 +253,13 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
                 assert!(m.offset + m.size <= layout.size, "{name}: {} runs past the block", m.name);
             }
         }
+
+        // `noise.wgsl` 已迁到 item 契约：它**不能**再自带 binding（host 只给 sceneTex /
+        // sceneSamp / host 三样），控件走 `host.user0..user2`。它单独是解析不了的——`host`
+        // 来自 host 的前导——所以这里查的是形状，不是反射结果。
+        let src = std::fs::read_to_string(root.join("noise.wgsl")).expect("noise.wgsl");
+        assert!(!src.contains("@group("), "noise.wgsl still declares its own bindings");
+        assert!(src.contains("fn fs("), "the item material supplies a fragment entry");
+        assert!(src.contains("host.user0"), "noise.wgsl reads its controls from the host block");
     }
 }
