@@ -406,3 +406,43 @@ fn the_noise_pattern_is_anchored_in_document_space() {
     close(one, render((180.0, 120.0), 1.0).expect("same adapter"), "the pattern moved with the node");
 }
 
+
+/// 第二份迁过来的材质：`grid.wgsl` 作为 item 画在它所属的节点里。mode 1（GRID）每个 cell 是四边
+/// 描线的方块，线落在 cell 边界上；节点外的像素一个都不许碰。
+#[test]
+fn the_migrated_grid_material_draws_cell_edges_inside_its_node() {
+    const GRID: &str = include_str!("../../../assets/wgsl/grid.wgsl");
+    let mut user = [0.0f32; 16];
+    user[0] = 1.0;   // mode: GRID
+    user[1] = 20.0;  // cell: 20 document px
+    user[2] = 0.0;   // gutter
+    user[3] = 0.0;   // offset
+    user[6] = 2.0;   // line: 2 document px, so the edge is a solid 2-device-px band at 100%
+    user[7] = 1.0;   // colour: white
+    user[8] = 1.0;
+    user[9] = 1.0;
+    user[10] = 1.0;
+
+    let (doc, page) = backdrop();
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    material_item_with_user(&mut scene, [1.0, 0.0, 0.0, 1.0, 20.0, 20.0], [100.0, 80.0], GRID, user);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("grid material");
+    let w = viewport().width as usize;
+    // 节点在 (20,20)，所以文档 x=60 是层内 40（cell 边界），x=70 是层内 50（cell 中间）。
+    // 1 设备像素的发丝线压在整数边界上，会落在两像素之间各占一半，所以看相邻两像素里最亮的那个。
+    let a = at(frame.as_slice(), 59, 50, w);
+    let b = at(frame.as_slice(), 60, 50, w);
+    let best = (0..3).map(|c| a[c].max(b[c])).collect::<Vec<_>>();
+    let mid_cell = at(frame.as_slice(), 70, 50, w);
+    let outside = at(frame.as_slice(), 10, 50, w);
+    eprintln!("edge {a:?} {b:?} mid {mid_cell:?} outside {outside:?}");
+    assert!(best.iter().all(|v| *v > 200), "the cell edge is not inked: {a:?} {b:?}");
+    assert_eq!(mid_cell, [255, 0, 0, 255], "the cell interior should stay the backdrop: {mid_cell:?}");
+    assert_eq!(outside, [255, 0, 0, 255], "the grid bled outside its node: {outside:?}");
+}
