@@ -893,7 +893,7 @@ pub(crate) struct RightFields {
     /// click whenever the one-shot `set_root` did not land, which is the "button does nothing" bug.
     popup_slot: Rc<std::cell::RefCell<Vec<(u64, crate::popovers::WindowState)>>>,
     /// 当前打开的窗口种类（根视图每帧写回）：触发按钮的选中态与「再点一次关闭」都读它。
-    popup_open_trigger: Rc<std::cell::RefCell<Option<String>>>,
+    pub(crate) popup_open_trigger: Rc<std::cell::RefCell<Option<String>>>,
     /// 渲染帧号 + 本帧开窗请求，见 `PopupReqs::toggle` 的同帧覆盖（不再丢弃第二次刷新）。
     popup_frame: Rc<std::cell::Cell<u64>>,
     popup_last_toggle: Rc<std::cell::RefCell<Option<(u64, String, usize)>>>,

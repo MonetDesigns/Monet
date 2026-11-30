@@ -1109,6 +1109,11 @@ impl WindowState {
         self.kind
     }
 
+    /// 卡片宽度（pt）。根视图把第二层浮层摆在第一层的左边，需要知道它占多宽。
+    pub(crate) fn width(&self) -> f32 {
+        self.width
+    }
+
     /// 高度由设计稿**固定**、不随内容测量的窗口。它们不吃 `measured_h` 回写，否则
     /// 「body 高度 = height + 列表 flex_1 撑满」会每帧把卡片顶高 40pt（越滚越大）。
     fn fixed_height(&self) -> bool {
