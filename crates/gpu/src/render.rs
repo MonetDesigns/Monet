@@ -2789,6 +2789,7 @@ struct HostBlock {
     user1: vec4<f32>,
     user2: vec4<f32>,
     user3: vec4<f32>,
+    metrics: vec4<f32>, // x = device px per document unit, y = its reciprocal, zw = 0
 };
 
 @group(0) @binding(0) var sceneTex: texture_2d<f32>;
@@ -2892,7 +2893,10 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         // scales with the length of its column. A material measures its own features against this,
         // not against a document-space box that means nothing at 256×.
         let (dw, dh) = (sw * (a * a + b * b).sqrt(), sh * (c * c + d * d).sqrt());
-        let values: [f32; 36] = [
+        // 文档单位 ↔ 设备像素：`size` 是矩阵的局部单位（= 文档单位），`dw/dh` 是它在屏幕上
+        // 落成的设备像素。材质（噪声、网格、阴影核）按文档尺寸谈“一个单元多大”，不按屏幕。
+        let per_doc = if sw > 1e-6 { dw / sw } else { 1.0 };
+        let values: [f32; 40] = [
             tl[0], tl[1], 0.0, 0.0, //
             tr[0], tr[1], 1.0, 0.0, //
             br[0], br[1], 1.0, 1.0, //
@@ -2902,6 +2906,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             plan.user[4], plan.user[5], plan.user[6], plan.user[7],
             plan.user[8], plan.user[9], plan.user[10], plan.user[11],
             plan.user[12], plan.user[13], plan.user[14], plan.user[15],
+            per_doc, 1.0 / per_doc.max(1e-6), 0.0, 0.0,
         ];
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material host"),

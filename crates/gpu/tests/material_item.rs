@@ -342,3 +342,43 @@ fn the_migrated_noise_material_paints_its_node_only() {
     assert!(inside[0] > 230 && inside[1] > 230 && inside[2] > 230, "the noise did not paint its node: {inside:?}");
     assert_eq!(outside, [255, 0, 0, 255], "the noise bled outside its node: {outside:?}");
 }
+
+/// 迁移后的噪声锚在**文档坐标**上（host 给 `meta.x` = 每文档单位多少设备像素），不是 uv、
+/// 也不是屏幕像素：同一个文档点在 100% 和 200% 下必须落到同一个噪声值。
+#[test]
+fn the_noise_pattern_is_anchored_in_document_space() {
+    const NOISE: &str = include_str!("../../../assets/wgsl/noise.wgsl");
+    let mut user = [0.0f32; 16];
+    user[0] = 0.0;   // kind: multi (continuous values, so the comparison is exact)
+    user[1] = 40.0;  // size: 40 document px per cell
+    user[2] = 100.0; // density 100%: the window keeps everything
+    user[3] = 3.0;   // seed
+    user[4] = 1.0;   // primary colour; its alpha is the amount the noise is mixed in with
+    user[7] = 1.0;
+
+    let render_at = |scale: f32, width: u32, height: u32| -> Option<[u8; 4]> {
+        let (doc, page) = backdrop();
+        let viewport = Viewport { origin: (0.0, 0.0), scale: f64::from(scale), width, height };
+        let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport);
+        let mat = [scale, 0.0, 0.0, scale, 20.0 * scale, 20.0 * scale];
+        material_item_with_user(&mut scene, mat, [100.0, 60.0], NOISE, user);
+        let mut renderer = Renderer::new()?;
+        let frame = renderer.render(&scene).expect("noise at this scale");
+        // 同一个文档点 (50, 50)：节点内，离边缘足够远，AA 碰不到。
+        let (x, y) = ((50.0 * scale) as usize, (50.0 * scale) as usize);
+        Some(at(frame.as_slice(), x, y, width as usize))
+    };
+
+    let Some(one) = render_at(1.0, 200, 100) else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let two = render_at(2.0, 400, 200).expect("the same adapter renders twice");
+    eprintln!("100% {one:?} 200% {two:?}");
+    for c in 0..3 {
+        assert!(
+            (i32::from(one[c]) - i32::from(two[c])).abs() <= 12,
+            "the same document point changed with zoom ({one:?} vs {two:?})"
+        );
+    }
+}

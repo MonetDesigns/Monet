@@ -16,11 +16,12 @@
 //   · type 0 = multi（RGB 三通道各自一份噪声，第四份做 alpha），
 //     type 1 = mono（0.213/0.715/0.072 亮度），type 2 = duo（两个互补窗口，两个颜色）。
 //
-// item 契约下的一处**有意不同**：Figma 的噪声挂在文档坐标上，旧通道要靠 `regionOriginPx`
-// （tile 在文档里的位置）和 `dpr` 才还原得出来；item 通道只拿得到 `uv` 与设备像素，所以这里把
-// 噪声挂在 **uv 网格**上：`q = (uv - 0.5) * nodeSizePx / size`。缩放时图案跟着节点一起放大，
-// 不重掷、不爬——和 `item_grain.wgsl` 的颗粒同一个选择。代价是同一份图层在不同缩放下纹理
-// 粗细不同（不会错位，只是密度变了）。
+// item 契约下的坐标：host 给 `px`（设备像素）、`params.xy`（节点屏幕尺寸）和
+// `metrics.x`（每文档单位多少设备像素 = 缩放 × dpr）。于是
+//   p = (px - 节点中心设备像素) * metrics.y      // 文档单位，相对节点中心
+//   q = p / size
+// ——就是 Figma 的 `tileToNodeSpace(uv) - nodeSpaceCenterPoint`，只不过中心点由 host
+// 直接给。噪声因此锚在**文档坐标**上：缩放只改采样密度，图案不动、不重掷。
 
 // @fx id noise
 // @fx label Noise
@@ -125,8 +126,9 @@ fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) 
     // 节点自己已经画进这一帧（材质排在填充之后），所以 `back` 就是本层的像素。
     let back = textureSample(sceneTex, sceneSamp, px * host.params.zw);
 
-    // 噪声锚在节点的 uv 网格上：图案跟着节点走，缩放只改变密度，不重掷。
-    let q = (uv - vec2<f32>(0.5, 0.5)) * max(host.params.xy, vec2<f32>(1.0, 1.0)) / ctl_size();
+    // 节点中心为原点、文档单位；Figma 的 noiseSize 是「每文档单位的频率」。
+    let p = (px - 0.5 * max(host.params.xy, vec2<f32>(1.0, 1.0))) * host.metrics.y;
+    let q = p / ctl_size();
 
     let s = i32(round(ctl_seed()));
     let n0 = (fbm(s + 0, q) + 1.0) * 0.5;
