@@ -1981,8 +1981,9 @@ fn material_source(path: &str) -> Option<String> {
 /// The materials on this page that the GPU scene can draw **as items**.
 ///
 /// Today that means: the file reads, and it declares no bindings of its own — the host supplies
-/// `sceneTex`, `sceneSamp` and `host` at group 0 and nothing else. A material that wants its own
-/// uniform or texture still goes through the old whole-page channel; it is not guessed at here.
+/// `sceneTex`, `sceneSamp`, `host` and `sceneMips` at group 0 and nothing else. A material that
+/// wants its own uniform or texture still goes through the old whole-page channel; it is not
+/// guessed at here.
 #[cfg(feature = "gpu")]
 fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Materials {
     let mut out = figcraft_gpu::doc_scene::Materials::new();

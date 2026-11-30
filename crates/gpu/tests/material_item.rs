@@ -50,7 +50,7 @@ fn material_item(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str)
 
 fn material_item_with_user(scene: &mut Scene, mat: [f32; 6], size: [f32; 2], source: &str, user: [f32; 16]) -> u32 {
     let program = scene.material("test/ramp.wgsl", source);
-    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program, user, expand: 0.0 }));
+    scene.items.push(Item::Material(MaterialNode { mat, size, clip: figcraft_gpu::Clip::NONE, program, user, expand: 0.0, corners: [0.0; 4] }));
     program
 }
 
@@ -481,6 +481,7 @@ mod shadow_item {
             program,
             user,
             expand,
+            corners: [0.0; 4],
         }));
         program
     }
@@ -541,6 +542,7 @@ fn the_shadow_offset_moves_the_box_and_a_corner_radius_keeps_the_edges_smooth() 
         program: offset_program,
         user: shadow_item::user(0.0, 40.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0], 1.0, 0.0),
         expand: 60.0,
+        corners: [0.0; 4],
     }));
     let Some(mut renderer) = Renderer::new() else {
         eprintln!("SKIP: no adapter");
@@ -564,6 +566,7 @@ fn the_shadow_offset_moves_the_box_and_a_corner_radius_keeps_the_edges_smooth() 
         program: round_program,
         user: shadow_item::user(0.0, 10.0, 10.0, 10.0, 0.0, [0.0, 0.0, 0.0, 1.0], 1.0, 12.0),
         expand: 40.0,
+        corners: [12.0; 4],
     }));
     let frame = renderer.render(&scene).expect("rounded shadow");
     let row: Vec<u8> = (60..140).map(|x| at(frame.as_slice(), x, 84, w)[0]).collect();
@@ -571,4 +574,74 @@ fn the_shadow_offset_moves_the_box_and_a_corner_radius_keeps_the_edges_smooth() 
     eprintln!("rounded row {row:?} max step {jump}");
 
     assert!(jump <= 40, "the rounded blur has a step of {jump} between neighbouring pixels: {row:?}");
+}
+
+/// 第四份迁过来的材质：`background_blur.wgsl` 作为 item，读 `sceneMips` 的 mip 链，把节点
+/// 下面的棋盘格糊开；节点外（包括圆角外、但仍在 quad 里）逐字节不变。
+#[test]
+fn the_migrated_background_blur_material_reads_the_mip_chain_inside_its_node() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::{Document, NodeKind};
+
+    const BLUR: &str = include_str!("../../../assets/wgsl/background_blur.wgsl");
+
+    // 200×100 的 10 px 棋盘格：节点内相邻格子是纯黑/纯白，模糊后应接近同一个灰。
+    let mut doc = Document::default();
+    let page = doc.pages[0];
+    if let Ok(n) = doc.get_mut(page) {
+        n.fills.clear();
+    }
+    for row in 0..10 {
+        for col in 0..20 {
+            let id = doc
+                .create(page, NodeKind::Rectangle, "checker", f64::from(col) * 10.0, f64::from(row) * 10.0, 10.0, 10.0)
+                .expect("checker");
+            let ink = if (row + col) % 2 == 0 { Color::new(0.0, 0.0, 0.0, 1.0) } else { Color::new(1.0, 1.0, 1.0, 1.0) };
+            if let Ok(n) = doc.get_mut(id) {
+                n.fills = vec![Paint::solid(ink)];
+            }
+        }
+    }
+
+    // 材质绑在文档里的一个圆角节点上，不是手推 item：这条路径同时验证 `corners` 从
+    // `doc_scene` 进到 host，以及 `Materials` 的绑定被就地画成材质。
+    let node = doc.create(page, NodeKind::Rectangle, "Blur", 50.0, 20.0, 100.0, 60.0).expect("blur node");
+    if let Ok(n) = doc.get_mut(node) {
+        n.fills.clear();
+        n.corners.radii = [12.0; 4];
+    }
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let before = renderer.render(&figcraft_gpu::doc_scene::build(&doc, page, &viewport())).expect("checker");
+
+    let mut user = [0.0f32; 16];
+    user[0] = 8.0; // blur, document px
+    let mut materials = figcraft_gpu::doc_scene::Materials::new();
+    materials.add_with_user(node, "test/background_blur.wgsl", BLUR, user);
+    let scene = figcraft_gpu::doc_scene::build_with(&doc, page, &viewport(), &materials);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+    let after = renderer.render(&scene).expect("background blur material");
+    let w = viewport().width as usize;
+
+    // 两个相邻格子的中心：模糊前一个纯白一个纯黑，模糊后都应离开端点、向中间靠。
+    let left = at(after.as_slice(), 95, 45, w);
+    let right = at(after.as_slice(), 105, 45, w);
+    let left_before = at(before.as_slice(), 95, 45, w);
+    let right_before = at(before.as_slice(), 105, 45, w);
+    let far = at(after.as_slice(), 15, 15, w);
+    let far_before = at(before.as_slice(), 15, 15, w);
+    // 圆角外、节点框内：coverage 必须把它丢掉，不能把底图涂成模糊色。
+    let corner = at(after.as_slice(), 52, 22, w);
+    let corner_before = at(before.as_slice(), 52, 22, w);
+    eprintln!("left {left:?}/{left_before:?} right {right:?}/{right_before:?} far {far:?}/{far_before:?} corner {corner:?}/{corner_before:?}");
+
+    assert!(left[0] > 40 && left[0] < 220, "the white square did not blur: {left:?}");
+    assert!(right[0] > 40 && right[0] < 220, "the black square did not blur: {right:?}");
+    assert!(left[0].abs_diff(left_before[0]) > 40, "left square unchanged: {left:?} vs {left_before:?}");
+    assert!(right[0].abs_diff(right_before[0]) > 40, "right square unchanged: {right:?} vs {right_before:?}");
+    assert_eq!(far, far_before, "the material painted outside its node");
+    assert_eq!(corner, corner_before, "the material painted outside the rounded corner");
 }

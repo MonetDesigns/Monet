@@ -635,7 +635,15 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
                 // 文本的 `width/height` 是**排版容器**（frame 给的那个框），不是文本自己占的盒。
                 // 材质画的是这个节点，所以按排版结果取盒，并把排版基线的位移并进矩阵。
                 let (mw, mh, mm) = material_box(n, m);
-                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(mm), size: [mw as f32, mh as f32], clip: inner, program, user, expand: material_expand(&source, &user) });
+                scene.push_material(crate::scene::MaterialNode {
+                    mat: crate::scene::matrix(mm),
+                    size: [mw as f32, mh as f32],
+                    clip: inner,
+                    program,
+                    user,
+                    expand: material_expand(&source, &user),
+                    corners: n.corners.radii.map(|r| r as f32),
+                });
             }
         }
     }
@@ -2425,6 +2433,33 @@ mod tests {
         let scene = build(&doc, page, &view());
         assert!(!scene.is_supported(), "the layer's children would be part of what the CPU scatters");
         assert!(scene.unsupported_features().iter().any(|u| u.feature == "effect"));
+    }
+
+    /// 材质拿到的是节点自己的形状，不只是外接框：四个圆角按 `[tl, tr, br, bl]` 原样进 item，
+    /// 背景模糊的解析覆盖和 glass 的圆角边缘都靠它。`wants_mips` 也只由源码是否读
+    /// `sceneMips` 决定。
+    #[test]
+    fn a_material_node_carries_its_corner_radii_and_mip_wish() {
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let id = doc.create(page, NodeKind::Rectangle, "Rounded", 10.0, 20.0, 100.0, 50.0).expect("a rectangle");
+        if let Ok(n) = doc.get_mut(id) {
+            n.corners.radii = [12.0, 8.0, 4.0, 2.0];
+        }
+        let mut materials = Materials::new();
+        materials.add(id, "test/background_blur.wgsl", "// sceneMips\n@fragment fn fs(@location(0) uv: vec2<f32>, @location(1) px: vec2<f32>) -> @location(0) vec4<f32> { return textureSampleLevel(sceneMips, sceneSamp, px, 0.0); }");
+
+        let scene = build_with(&doc, page, &view(), &materials);
+        let material = scene
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::scene::Item::Material(material) => Some(material),
+                _ => None,
+            })
+            .expect("a material item");
+        assert_eq!(material.corners, [12.0, 8.0, 4.0, 2.0]);
+        assert!(scene.materials[material.program as usize].wants_mips);
     }
 }
 

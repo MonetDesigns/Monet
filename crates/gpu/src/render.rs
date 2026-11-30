@@ -1001,6 +1001,31 @@ struct SeedPass {
     bind: wgpu::BindGroup,
 }
 
+/// The frame under a material, with a full mip chain.
+///
+/// A material's blur is expressed in device pixels (`log2(radius)`), exactly like Figma's backdrop
+/// shader, so the shader needs *mip levels*, not a single pre-blurred copy. Level 0 is the frame as
+/// it stands; each later level is the 2×2 box average of the one above. The material samples this
+/// with `textureSampleLevel`, so a 200 px blur costs one tap, not a 400-tap loop.
+struct MaterialMips {
+    _texture: wgpu::Texture,
+    /// Mip 0 alone: what `sceneTex` reads, so existing materials keep a flat copy.
+    flat: wgpu::TextureView,
+    /// The whole chain: what `sceneMips` reads.
+    all: wgpu::TextureView,
+    /// One view per level, used as the render target of its resample pass.
+    levels: Vec<wgpu::TextureView>,
+    /// One resample bind per level: level 0 reads the frame, level `i` reads `levels[i - 1]`.
+    binds: Vec<wgpu::BindGroup>,
+}
+
+/// What keeps a material draw's backdrop alive until submit: the blurred copy for materials that
+/// do not read mips, or the mip chain for those that do.
+enum MaterialKeep {
+    Chain(BackdropResources),
+    Mips(MaterialMips),
+}
+
 /// How far below frame resolution a blur of `sigma` must run: the smallest power of two that brings
 /// the sigma inside the shader's scan. A tent scales exactly with resolution, so a blur of `sigma`
 /// on a frame halved `k` times is the same kernel as a blur of `sigma / k` there.
@@ -1721,9 +1746,9 @@ impl Renderer {
             bind_group_layouts: &[Some(&resample_layout)],
             immediate_size: 0,
         });
-        // External materials: the frame so far, a sampler, and the host block (the quad's four
-        // corners in device pixels + the frame size). Every material shares this one shape; what
-        // differs is only its fragment stage.
+        // External materials: the frame so far, a sampler, the host block (the quad's four corners
+        // in device pixels + the frame size), and the same frame with a mip chain. Every material
+        // shares this one shape; what differs is only its fragment stage.
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
@@ -1747,6 +1772,16 @@ impl Renderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -2767,12 +2802,79 @@ impl Renderer {
         }
     }
 
+    /// The frame under a material with a full mip chain: level 0 is a copy of `source`, each later
+    /// level is the 2×2 box average of the one above.
+    fn material_mips(&self, width: u32, height: u32, source: &wgpu::TextureView) -> MaterialMips {
+        use wgpu::TextureUsages as U;
+        let side = width.max(height).max(1);
+        // `floor(log2(side)) + 1`: the deepest chain the texture can hold, ending at 1×1.
+        let count = 32 - side.leading_zeros();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material backdrop mips"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut levels = Vec::with_capacity(count as usize);
+        for level in 0..count {
+            levels.push(texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("material backdrop mip"),
+                format: None,
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                usage: None,
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+            }));
+        }
+        let mut binds = Vec::with_capacity(count as usize);
+        for i in 0..levels.len() {
+            let above = if i == 0 { source } else { &levels[i - 1] };
+            binds.push(self.resample_bind(above));
+        }
+        let flat = levels[0].clone();
+        let all = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        MaterialMips { _texture: texture, flat, all, levels, binds }
+    }
+
+    /// Record the mip chain: one resample pass per level, each reading the level above. The first
+    /// pass reads the frame; a pass never reads its own target, so the barrier between passes is
+    /// the only synchronization needed.
+    fn encode_material_mips(&self, encoder: &mut wgpu::CommandEncoder, res: &MaterialMips, label: &str) {
+        for (level, bind) in res.levels.iter().zip(&res.binds) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: level,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.resample_pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
     /// The WGSL a material file is compiled as: the host's half of the contract, then the file.
     ///
     /// The host owns the quad. The node's four corners arrive in device pixels with their uv, so a
     /// rotated or scaled node's material follows the node exactly, and a material cannot disagree
     /// with the shape it is attached to. `sceneTex` is the frame **under** the node: this item has
     /// not been drawn yet, so the node is not in its own backdrop and nothing has to be cut out.
+    /// `sceneMips` is the same frame with a full mip chain, for a blur whose kernel cannot fit the
+    /// scan; it costs nothing unless the material's source names it.
     ///
     /// A material supplies only its fragment stage:
     /// `@fragment fn entry(uv: vec2<f32>, px: vec2<f32>) -> @location(0) vec4<f32>` — either
@@ -2790,11 +2892,13 @@ struct HostBlock {
     user2: vec4<f32>,
     user3: vec4<f32>,
     metrics: vec4<f32>, // x = device px per document unit, y = its reciprocal, zw = 0
+    corners: vec4<f32>, // the node's own radii [tl, tr, br, bl] in document units
 };
 
 @group(0) @binding(0) var sceneTex: texture_2d<f32>;
 @group(0) @binding(1) var sceneSamp: sampler;
 @group(0) @binding(2) var<uniform> host: HostBlock;
+@group(0) @binding(3) var sceneMips: texture_2d<f32>;
 
 struct HostOut {
     @builtin(position) position: vec4<f32>,
@@ -2841,9 +2945,9 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
 
         let composed = format!("{}{}", Self::MATERIAL_PREAMBLE, program.source);
         let manifest = crate::manifest::reflect(&composed).map_err(|err| err.to_string())?;
-        if let Some(extra) = manifest.bindings.iter().find(|b| b.group != 0 || b.binding > 2) {
+        if let Some(extra) = manifest.bindings.iter().find(|b| b.group != 0 || b.binding > 3) {
             return Err(format!(
-                "declares its own binding `{}` (@group({}) @binding({})); this build only provides sceneTex, sceneSamp and host",
+                "declares its own binding `{}` (@group({}) @binding({})); this build only provides sceneTex, sceneSamp, host and sceneMips",
                 extra.name, extra.group, extra.binding
             ));
         }
@@ -2882,8 +2986,10 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
     }
 
     /// The host block and bind group for one material draw: the node's four corners in device
-    /// pixels (with their uv), the node's size and the frame's reciprocal size.
-    fn material_bind(&self, width: u32, height: u32, plan: &MaterialNode, backdrop: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
+    /// pixels (with their uv), the node's size, the frame's reciprocal size and the node's own
+    /// corner radii. `flat` is the frame under the node; `mips` is the same frame with a full mip
+    /// chain (the same view twice when the material never asked for it).
+    fn material_bind(&self, width: u32, height: u32, plan: &MaterialNode, flat: &wgpu::TextureView, mips: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
         let [a, b, c, d, tx, ty] = plan.mat;
         let (sw, sh) = (plan.size[0], plan.size[1]);
         let corner = |x: f32, y: f32| [a * x + c * y + tx, b * x + d * y + ty];
@@ -2896,7 +3002,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         let e = plan.expand.max(0.0) * per_doc;
         let (tl, tr) = (corner(-e, -e), corner(sw + e, -e));
         let (br, bl) = (corner(sw + e, sh + e), corner(-e, sh + e));
-        let values: [f32; 40] = [
+        let values: [f32; 44] = [
             tl[0], tl[1], 0.0, 0.0, //
             tr[0], tr[1], 1.0, 0.0, //
             br[0], br[1], 1.0, 1.0, //
@@ -2907,6 +3013,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             plan.user[8], plan.user[9], plan.user[10], plan.user[11],
             plan.user[12], plan.user[13], plan.user[14], plan.user[15],
             per_doc, 1.0 / per_doc.max(1e-6), plan.expand.max(0.0), 0.0,
+            plan.corners[0], plan.corners[1], plan.corners[2], plan.corners[3],
         ];
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material host"),
@@ -2919,9 +3026,10 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             label: Some("material"),
             layout: &self.material_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(backdrop) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(flat) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(mips) },
             ],
         });
         (buffer, bind)
@@ -4072,7 +4180,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             let mut bound_mesh = false;
             let mut backdrops: Vec<BackdropResources> = Vec::new();
             let mut glass_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
-            let mut material_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
+            let mut material_binds: Vec<(MaterialKeep, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
             for cmd in &cmds {
                 if let Cmd::Glass(index) = *cmd {
                     let plan = glasses.get(index).cloned();
@@ -4118,12 +4226,29 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     // drawn right now. That is what makes the whole "cut a hole and composite it
                     // back" step unnecessary — the backdrop a material reads is the one it should
                     // read, and text or a shadow under this node was never removed.
-                    let Some(res) = self.backdrop_resources(w, h, 0.0, &target.view) else {
-                        continue;
+                    //
+                    // A material that names `sceneMips` gets the frame with a full mip chain, so a
+                    // wide blur is one `textureSampleLevel`, not a tap loop. Everything else keeps
+                    // the flat copy it has always read and pays nothing for the chain.
+                    let wants_mips = scene.materials.get(plan.program as usize).map_or(false, |program| program.wants_mips);
+                    let keep = if wants_mips {
+                        let res = self.material_mips(w, h, &target.view);
+                        drop(pass);
+                        self.encode_material_mips(&mut encoder, &res, "material backdrop mips");
+                        MaterialKeep::Mips(res)
+                    } else {
+                        let Some(res) = self.backdrop_resources(w, h, 0.0, &target.view) else {
+                            continue;
+                        };
+                        drop(pass);
+                        self.encode_backdrop_chain(&mut encoder, &res, "material backdrop");
+                        MaterialKeep::Chain(res)
                     };
-                    drop(pass);
-                    self.encode_backdrop_chain(&mut encoder, &res, "material backdrop");
-                    let (uniform, draw) = self.material_bind(w, h, plan, &res.pong_view);
+                    let (flat, mips) = match &keep {
+                        MaterialKeep::Chain(res) => (&res.pong_view, &res.pong_view),
+                        MaterialKeep::Mips(res) => (&res.flat, &res.all),
+                    };
+                    let (uniform, draw) = self.material_bind(w, h, plan, flat, mips);
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("frame (material)"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4155,7 +4280,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     }
                     pass.draw(0..6, 0..1);
                     pass.set_scissor_rect(0, 0, w, h);
-                    material_binds.push((res, uniform, draw));
+                    material_binds.push((keep, uniform, draw));
                     bound_shapes = false;
                     bound_mesh = false;
                     continue;

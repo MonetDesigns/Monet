@@ -508,6 +508,9 @@ pub struct MaterialNode {
     /// `ROUNDED_RECTANGLE_BLUR` 把 quad 四边各外扩 `blurRadius` 才不会被框切掉。
     /// host 只负责把 quad 撑开，撑多少由材质自己声明（`// @fx expand u.blur …`）。
     pub expand: f32,
+    /// 节点自己的圆角半径，文档单位，顺序 `[tl, tr, br, bl]`。材质拿到的是**节点形状**，
+    /// 不只是外接框：背景模糊的覆盖、glass 的圆角边缘都不能再靠“矩形”猜。
+    pub corners: [f32; 4],
 }
 
 /// One material program a scene draws. `source` is the material's own WGSL; the host adds the
@@ -517,6 +520,9 @@ pub struct MaterialProgram {
     /// Stable identity, so the renderer compiles each file once (the path, today).
     pub key: String,
     pub source: String,
+    /// 源码里是否读了 `sceneMips`。只有这种材质才需要每帧建一条 backdrop mip 链；
+    /// 其余材质仍拿一张平的拷贝，不为一句话付整条链的代价。
+    pub wants_mips: bool,
 }
 
 /// One thing to draw, in painter's order: an SDF shape, a tessellated path, a shadow, a layer blur,
@@ -985,7 +991,8 @@ impl Scene {
         if let Some(i) = self.materials.iter().position(|p| p.key == key) {
             return i as u32;
         }
-        self.materials.push(MaterialProgram { key, source: source.into() });
+        let source: String = source.into();
+        self.materials.push(MaterialProgram { key, wants_mips: source.contains("sceneMips"), source });
         (self.materials.len() - 1) as u32
     }
 
