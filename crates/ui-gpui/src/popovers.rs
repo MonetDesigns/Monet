@@ -658,6 +658,61 @@ struct PropertyCreateState {
     preferred_open: Rc<Cell<bool>>,
 }
 
+/// 「编辑组件属性」窗口要读的一份快照（由右栏 `ComponentData` 填）。
+///
+/// 与 [`PropertyCreateState`] 分开：创建窗口只有草稿，编辑窗口要带属性的当前值、值列表和首选
+/// 组件；两者共用同一组窗口控件（`property_form_label` / `property_pick_row` / 候选列表）。
+#[derive(Clone)]
+pub(crate) struct ComponentPropertyInit {
+    pub owner: u64,
+    pub name: String,
+    pub kind: &'static str,
+    pub default: String,
+    /// variant 属性的全部值（Figma 的 Values 列表）。
+    pub values: Vec<String>,
+    /// instanceSwap 的默认组件候选（显示名, id）。
+    pub options: Vec<(String, u64)>,
+    /// slot / instanceSwap 的 preferred 组件 id。
+    pub preferred: Vec<u64>,
+    /// 文件里全部组件（首选组件勾选列表；为空时退回 `options`）。
+    pub candidates: Vec<(String, u64)>,
+}
+
+/// 「编辑组件属性」窗口的跨帧状态（Figma / 上游 `component_panel.rs::prop_edit_window`）。
+///
+/// 每个输入框都是独立 `Entity<TextField>`，改名 / 改值只推一条 `component.editProperty`；
+/// 值列表与首选列表用 `Rc<RefCell>` 做**乐观副本**，提交后立刻写回，窗口不会等右栏下一帧
+/// 重建才更新（否则用户刚改完的名字会闪回旧值）。
+#[derive(Clone)]
+struct PropEditState {
+    owner: u64,
+    kind: &'static str,
+    cmds: Cmds,
+    /// 属性名（改名后跟着新名字定位同一条属性）。
+    name: Rc<RefCell<String>>,
+    /// variant 属性的值列表。
+    values: Rc<RefCell<Vec<String>>>,
+    /// 默认值（variant 是值名；text 是文本；instanceSwap 是组件显示名）。
+    default: Rc<RefCell<String>>,
+    /// slot / instanceSwap 的 preferred 组件 id。
+    preferred: Rc<RefCell<Vec<u64>>>,
+    /// instanceSwap 的默认组件 id。
+    swap: Rc<Cell<Option<u64>>>,
+    /// instanceSwap / preferred 的候选组件。
+    candidates: Vec<(String, u64)>,
+    /// 每个值的输入框，与 `values` 一一对应；值改名 / 新增后整组重建。
+    value_fields: Rc<RefCell<Vec<(String, Entity<TextField>)>>>,
+    /// 「Default value」/「Preferred components」的候选列表是否展开。
+    default_open: Rc<Cell<bool>>,
+    preferred_open: Rc<Cell<bool>>,
+    /// 名称输入框。
+    name_field: Entity<TextField>,
+    /// text 属性的默认值输入框。
+    default_field: Option<Entity<TextField>>,
+    /// boolean 属性的默认值。
+    boolean: Rc<Cell<bool>>,
+}
+
 /// 样式编辑器正文（egui `style_picker::editor`）：Name / Description 两个输入框 + 属性行 +
 /// 是否有选区（决定要不要画 "Update from selection"）。全部照源码字段来。
 #[derive(Clone)]
@@ -843,6 +898,8 @@ pub(crate) struct WindowState {
     header_dropdown: Option<Setting>,
     /// 「创建组件属性」弹窗的草稿；`Some` 时走专用 body（Name/Value/Preferred + Create 按钮）。
     prop_create: Option<PropertyCreateState>,
+    /// 「编辑组件属性」窗口的状态；`Some` 时走专用 body（Name / Default / Values / Preferred）。
+    prop_edit: Option<PropEditState>,
     /// 平滑圆角小窗的当前值（0..1，拖动时由通用滑条写回）；`Some` 时才画那条滑条。
     smoothing: Option<Rc<Cell<f32>>>,
     tabs: Option<(Vec<SharedString>, Rc<RefCell<u8>>)>,
@@ -1079,6 +1136,7 @@ impl WindowState {
             settings: Rc::new(RefCell::new(Vec::new())),
             header_dropdown: None,
             prop_create: None,
+            prop_edit: None,
             smoothing: None,
             tabs: None,
             search: None,
@@ -2002,99 +2060,465 @@ impl WindowState {
     /// `default` = 当前默认值显示串，`options` = variant 值 / swap 候选显示串。
     /// 正文全部用通用 `Setting` 行：Name 与 Default 是 `Setting::Field`（TextField），
     /// variant 值用 `Setting::Dropdown` 选；提交走 `component.editProperty`。
-    pub(crate) fn component_property(
-        cmds: Cmds,
-        cx: &mut App,
-        owner: u64,
-        name: String,
-        kind: &'static str,
-        default: String,
-        options: Vec<(String, u64)>,
-        anchor: Point<Pixels>,
-    ) -> Self {
-        let mut w = Self::base(WindowKind::ComponentProperty, tr("Edit property"), cmds, Open::Anchor(anchor));
-        w.width = 300.0;
+    pub(crate) fn component_property(cmds: Cmds, cx: &mut App, init: ComponentPropertyInit, anchor: Point<Pixels>) -> Self {
+        let mut w = Self::base(WindowKind::ComponentProperty, tr("Edit property"), cmds.clone(), Open::Anchor(anchor));
+        w.width = 264.0;
         w.pad = 12.0;
-        // Name + 一行默认值/下拉 + 类型说明；variant 多一行（默认值下拉）。
-        w.height = HEADER_H + 3.0 * 32.0 + 24.0;
-        let mut settings = Vec::new();
-        // Name：改名用 newName；owner + 原 name 定位属性。
-        let nc = w.cmds.clone();
-        let n_old = name.clone();
-        let name_field = TextField::build(cx, 176.0, move |tf, _| {
-            tf.set_value(n_old.clone());
-            let nc = nc.clone();
-            let n_old = n_old.clone();
-            tf.set_on_commit(move |text, _w, _cx| {
-                let next = text.trim();
-                if !next.is_empty() && next != n_old {
-                    nc.push(Cmd {
-                        id: "component.editProperty",
-                        params: Some(json!({ "id": owner, "name": n_old, "newName": next })),
-                    });
-                }
-            });
-        });
-        settings.push(Setting::Field { tab: 0, label: tr("Name").into(), field: name_field });
-        // 默认值：按引擎 coerce 契约分别渲染（见 engine cmd/component/props.rs::coerce）。
-        // - boolean: 文本 true/false（coerce 认）→ 通用 Field
-        // - text: 字符串 → 通用 Field
-        // - variant: 候选值下拉 → Dropdown（default 是字符串值）
-        // - instanceSwap: 必须是 component id → Dropdown（Opt 的 params 用 id 数字）
-        // - slot: 引擎不接受 default → 不画这一行，只提示
-        match kind {
-            "variant" => {
-                settings.push(Setting::Dropdown {
-                    tab: 0,
-                    label: tr("Default value").into(),
-                    current: Rc::new(RefCell::new(SharedString::from(default.clone()))),
-                    options: options
-                        .into_iter()
-                        .map(|(label, _)| Opt::new(label.clone(), "component.editProperty", json!({ "id": owner, "name": name, "default": label })))
-                        .collect(),
-                    anchor: Rc::new(RefCell::new(None)),
+        // 高度只是估算（header + 各行）；弹窗量到真实高度后会自己修正。
+        let values_h = (init.values.len() as f32 * 30.0).clamp(30.0, 300.0);
+        w.height = HEADER_H
+            + match init.kind {
+                "variant" => 132.0 + values_h + 30.0,
+                "instanceSwap" | "slot" => 132.0,
+                _ => 104.0,
+            };
+
+        let name = Rc::new(RefCell::new(init.name.clone()));
+        let name_field = {
+            let name = name.clone();
+            let nc = cmds.clone();
+            let owner = init.owner;
+            TextField::build(cx, 240.0, move |tf, _| {
+                tf.set_value(name.borrow().clone());
+                tf.set_placeholder(SharedString::from(tr("Name")));
+                let name = name.clone();
+                let nc = nc.clone();
+                tf.set_on_commit(move |text, _w, _cx| {
+                    let next = text.trim();
+                    let mut cur = name.borrow_mut();
+                    if !next.is_empty() && next != cur.as_str() {
+                        nc.push(Cmd {
+                            id: "component.editProperty",
+                            params: Some(json!({ "id": owner, "name": cur.clone(), "newName": next })),
+                        });
+                        *cur = next.to_string();
+                    }
                 });
+            })
+        };
+        let default = Rc::new(RefCell::new(init.default.clone()));
+        let boolean = Rc::new(Cell::new(init.default == tr("True") || init.default.eq_ignore_ascii_case("true")));
+        let default_field = (init.kind == "text").then(|| {
+            let default = default.clone();
+            let dc = cmds.clone();
+            let d_name = name.clone();
+            let owner = init.owner;
+            TextField::build(cx, 240.0, move |tf, _| {
+                tf.set_value(default.borrow().clone());
+                tf.set_placeholder(SharedString::from(tr("Default")));
+                let default = default.clone();
+                let dc = dc.clone();
+                let d_name = d_name.clone();
+                tf.set_on_commit(move |text, _w, _cx| {
+                    // Text properties keep their bytes: the engine's Text coercion stores the
+                    // string verbatim, so trimming would silently change a saved default.
+                    *default.borrow_mut() = text.to_string();
+                    dc.push(Cmd {
+                        id: "component.editProperty",
+                        params: Some(json!({ "id": owner, "name": d_name.borrow().clone(), "default": text })),
+                    });
+                });
+            })
+        });
+        let swap = {
+            let mut candidates = init.candidates.clone();
+            if candidates.is_empty() {
+                candidates = init.options.clone();
+            }
+            // `ComponentDef.default` 存的是组件**名**（右栏要显示），id 只能从候选里按名字找回。
+            let id = if init.kind == "instanceSwap" {
+                candidates.iter().find(|(name, _)| *name == init.default).map(|(_, id)| *id)
+            } else {
+                None
+            };
+            Rc::new(Cell::new(id))
+        };
+        let mut candidates = init.candidates.clone();
+        if candidates.is_empty() {
+            candidates = init.options.clone();
+        }
+        w.prop_edit = Some(PropEditState {
+            owner: init.owner,
+            kind: init.kind,
+            cmds,
+            name,
+            values: Rc::new(RefCell::new(init.values)),
+            default,
+            preferred: Rc::new(RefCell::new(init.preferred)),
+            swap,
+            candidates,
+            value_fields: Rc::new(RefCell::new(Vec::new())),
+            default_open: Rc::new(Cell::new(false)),
+            preferred_open: Rc::new(Cell::new(false)),
+            name_field,
+            default_field,
+            boolean,
+        });
+        w
+    }
+
+    /// 一行小标题（11 pt、次要色），创建 / 编辑属性两个窗口共用。
+    fn property_form_label(text: impl Into<SharedString>) -> gpui::Div {
+        let t = tokens();
+        div()
+            .pt(pt(2.0))
+            .pb(pt(3.0))
+            .text_size(pt(11.0))
+            .text_color(rgba(t.text_secondary))
+            .child(text.into())
+    }
+
+    /// 一个「点开候选列表」的字段行（默认值 / 首选组件）：整行可点，右端 chevron。
+    fn property_pick_row(id: &str, value: String, open: Rc<Cell<bool>>, cmds: &Cmds) -> gpui::Stateful<gpui::Div> {
+        let t = tokens();
+        let wake = cmds.clone();
+        div()
+            .id(SharedString::from(format!("prop-edit-{id}")))
+            .w_full()
+            .h(pt(26.0))
+            .mb(pt(6.0))
+            .px(pt(6.0))
+            .rounded(pt(5.0))
+            .bg(rgba(t.hover))
+            .flex()
+            .flex_row()
+            .items_center()
+            .cursor_pointer()
+            .text_size(pt(11.0))
+            .text_color(rgba(t.text))
+            .child(div().flex_1().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().child(SharedString::from(value)))
+            .child(crate::widgets::icon::paint(crate::widgets::Icon::ChevronDown, rgba(t.icon), 12.0))
+            .on_mouse_down(MouseButton::Left, move |_e, _w, _cx| {
+                open.set(!open.get());
+                wake.wake();
+            })
+    }
+
+    /// 候选组件 / 值的一行（单选）：勾选态 + 名字，点一下写回 `PropEditState`。
+    fn property_choice_row(name: String, chosen: bool, on_pick: Rc<dyn Fn()>) -> gpui::Div {
+        let t = tokens();
+        div()
+            .h(pt(24.0))
+            .px(pt(6.0))
+            .rounded(pt(4.0))
+            .flex()
+            .items_center()
+            .gap(pt(6.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(t.hover)))
+            .when(chosen, |d| d.bg(rgba(t.selected_row)))
+            .child(
+                div()
+                    .w(px(14.0))
+                    .flex_none()
+                    .when(chosen, |d| d.child(crate::widgets::icon::paint(crate::widgets::Icon::Check, rgba(t.text), 12.0))),
+            )
+            .child(div().flex_1().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().text_size(pt(11.0)).text_color(rgba(t.text)).child(SharedString::from(name)))
+            .on_mouse_down(MouseButton::Left, move |_e, _w, _cx| on_pick())
+    }
+
+    /// 值列表的输入框与 `values` 对齐；值改名 / 新增后整组重建（提交闭包捕获的旧值要跟着换）。
+    fn sync_prop_value_fields(cx: &mut App, st: &PropEditState) {
+        if st.kind != "variant" {
+            return;
+        }
+        let values = st.values.borrow().clone();
+        let needs_rebuild = {
+            let fields = st.value_fields.borrow();
+            fields.len() != values.len() || fields.iter().zip(values.iter()).any(|((old, _), v)| old != v)
+        };
+        if !needs_rebuild {
+            return;
+        }
+        let mut out = Vec::new();
+        for value in values {
+            let old = value.clone();
+            let st2 = st.clone();
+            let field = TextField::build(cx, 240.0, move |tf, _| {
+                tf.set_value(old.clone());
+                tf.set_placeholder(SharedString::from(tr("Value")));
+                let st2 = st2.clone();
+                let old = old.clone();
+                tf.set_on_commit(move |text, _w, _cx| {
+                    let next = text.trim().to_string();
+                    if next.is_empty() || next == old {
+                        return;
+                    }
+                    {
+                        let mut vals = st2.values.borrow_mut();
+                        if let Some(pos) = vals.iter().position(|v| *v == old) {
+                            vals[pos] = next.clone();
+                        }
+                    }
+                    {
+                        let mut default = st2.default.borrow_mut();
+                        if *default == old {
+                            *default = next.clone();
+                        }
+                    }
+                    st2.value_fields.borrow_mut().clear();
+                    st2.cmds.push(Cmd {
+                        id: "component.editProperty",
+                        params: Some(json!({
+                            "id": st2.owner,
+                            "name": st2.name.borrow().clone(),
+                            "value": old,
+                            "newValue": next,
+                        })),
+                    });
+                    st2.cmds.wake();
+                });
+            });
+            out.push((value, field));
+        }
+        *st.value_fields.borrow_mut() = out;
+    }
+
+    /// 「Edit property」窗口正文：Name / 默认值 / 值列表 / 首选组件。
+    ///
+    /// 对齐上游 `component_panel.rs::prop_edit_window`：variant 属性编辑值列表（可滚动、可加值），
+    /// 其余属性编辑默认值；slot / instance swap 另有 Preferred components。
+    fn property_edit_body(&self, cx: &mut App) -> AnyElement {
+        let Some(st) = self.prop_edit.clone() else { return popover_body().into_any_element() };
+        Self::sync_prop_value_fields(cx, &st);
+        let t = tokens();
+        let mut body = popover_body().px(pt(0.0)).flex().flex_col();
+
+        body = body.child(Self::property_form_label(tr("Name")));
+        body = body.child(div().w_full().h(pt(26.0)).mb(pt(6.0)).child(st.name_field.clone()));
+
+        match st.kind {
+            "variant" => {
+                body = body.child(Self::property_form_label(tr("Default value (the top-left variant)")));
+                body = body.child(Self::property_pick_row(
+                    "default",
+                    st.default.borrow().clone(),
+                    st.default_open.clone(),
+                    &st.cmds,
+                ));
+                if st.default_open.get() {
+                    let mut list = div()
+                        .id("prop-edit-default-list")
+                        .w_full()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .mb(pt(6.0));
+                    for value in st.values.borrow().clone() {
+                        let chosen = *st.default.borrow() == value;
+                        let st2 = st.clone();
+                        let picked = value.clone();
+                        list = list.child(Self::property_choice_row(value, chosen, Rc::new(move || {
+                            *st2.default.borrow_mut() = picked.clone();
+                            st2.default_open.set(false);
+                            st2.cmds.push(Cmd {
+                                id: "component.editProperty",
+                                params: Some(json!({
+                                    "id": st2.owner,
+                                    "name": st2.name.borrow().clone(),
+                                    "default": picked,
+                                })),
+                            });
+                            st2.cmds.wake();
+                        })));
+                    }
+                    body = body.child(list);
+                }
+                body = body.child(Self::property_form_label(tr("Values")));
+                let fields = st.value_fields.borrow().clone();
+                let mut list = div()
+                    .id("prop-edit-values")
+                    .w_full()
+                    .max_h(px(300.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(pt(4.0));
+                for (_, field) in fields {
+                    list = list.child(div().w_full().h(pt(26.0)).child(field));
+                }
+                body = body.child(list);
+                // Figma 的「Add variant with a new value」：加值会新建一个变体，集合保持选中。
+                let st2 = st.clone();
+                let add = div()
+                    .w_full()
+                    .h(pt(26.0))
+                    .mt(pt(4.0))
+                    .rounded(pt(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(t.hover)))
+                    .text_size(pt(11.0))
+                    .text_color(rgba(t.text))
+                    .child(tr("Add variant with a new value"))
+                    .on_mouse_down(MouseButton::Left, move |_e, _w, _cx| {
+                        let values = st2.values.borrow().clone();
+                        let fresh = (values.len() + 1..)
+                            .map(|n| format!("Value {n}"))
+                            .find(|n| !values.contains(n))
+                            .unwrap_or_else(|| format!("Value {}", values.len() + 1));
+                        st2.values.borrow_mut().push(fresh.clone());
+                        st2.value_fields.borrow_mut().clear();
+                        st2.cmds.push(Cmd {
+                            id: "component.addVariant",
+                            params: Some(json!({
+                                "id": st2.owner,
+                                "property": st2.name.borrow().clone(),
+                                "value": fresh,
+                            })),
+                        });
+                        st2.cmds.push(Cmd { id: "select.set", params: Some(json!({ "ids": [st2.owner] })) });
+                        st2.cmds.wake();
+                    });
+                body = body.child(add);
+            }
+            "boolean" => {
+                body = body.child(Self::property_form_label(tr("Default")));
+                let on = st.boolean.get();
+                let st2 = st.clone();
+                let toggle = div()
+                    .id("prop-edit-boolean")
+                    .w_full()
+                    .h(pt(26.0))
+                    .px(pt(6.0))
+                    .rounded(pt(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(pt(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(t.hover)))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .when(on, |d| d.child(crate::widgets::icon::paint(crate::widgets::Icon::Check, rgba(t.text), 12.0))),
+                    )
+                    .child(
+                        div()
+                            .text_size(pt(11.0))
+                            .text_color(rgba(t.text))
+                            .child(if on { tr("True") } else { tr("False") }),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_e, _w, _cx| {
+                        st2.boolean.set(!st2.boolean.get());
+                        st2.cmds.push(Cmd {
+                            id: "component.editProperty",
+                            params: Some(json!({
+                                "id": st2.owner,
+                                "name": st2.name.borrow().clone(),
+                                "default": st2.boolean.get(),
+                            })),
+                        });
+                        st2.cmds.wake();
+                    });
+                body = body.child(toggle);
+            }
+            "text" => {
+                body = body.child(Self::property_form_label(tr("Default")));
+                if let Some(field) = &st.default_field {
+                    body = body.child(div().w_full().h(pt(26.0)).child(field.clone()));
+                }
             }
             "instanceSwap" => {
-                settings.push(Setting::Dropdown {
-                    tab: 0,
-                    label: tr("Default instance").into(),
-                    current: Rc::new(RefCell::new(SharedString::from(default.clone()))),
-                    options: options
-                        .into_iter()
-                        .map(|(label, id)| Opt::new(label, "component.editProperty", json!({ "id": owner, "name": name, "default": id })))
-                        .collect(),
-                    anchor: Rc::new(RefCell::new(None)),
-                });
+                body = body.child(Self::property_form_label(tr("Default")));
+                let shown = st
+                    .swap
+                    .get()
+                    .and_then(|id| st.candidates.iter().find(|(_, i)| *i == id).map(|(n, _)| n.clone()))
+                    .unwrap_or_else(|| tr("Missing").to_string());
+                body = body.child(Self::property_pick_row("swap", shown, st.default_open.clone(), &st.cmds));
+                if st.default_open.get() {
+                    let mut list = div()
+                        .id("prop-edit-swap-list")
+                        .w_full()
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .mb(pt(6.0));
+                    for (name, id) in st.candidates.clone() {
+                        let chosen = st.swap.get() == Some(id);
+                        let st2 = st.clone();
+                        list = list.child(Self::property_choice_row(name, chosen, Rc::new(move || {
+                            st2.swap.set(Some(id));
+                            st2.default_open.set(false);
+                            st2.cmds.push(Cmd {
+                                id: "component.editProperty",
+                                params: Some(json!({
+                                    "id": st2.owner,
+                                    "name": st2.name.borrow().clone(),
+                                    "default": id,
+                                })),
+                            });
+                            st2.cmds.wake();
+                        })));
+                    }
+                    body = body.child(list);
+                }
             }
             "slot" => {
-                settings.push(Setting::Caption { tab: 0, text: tr("Fill this slot in an instance").into() });
+                // 插槽没有默认值：Figma 只在实例里填内容，这里只提示 + 首选组件。
+                body = body.child(
+                    div()
+                        .w_full()
+                        .pt(pt(2.0))
+                        .pb(pt(8.0))
+                        .text_size(pt(11.0))
+                        .text_color(rgba(t.text_secondary))
+                        .child(tr("Fill this slot in an instance")),
+                );
             }
-            _ => {
-                let dc = w.cmds.clone();
-                let d_name = name.clone();
-                let d_kind = kind;
-                let default_field = TextField::build(cx, 176.0, move |tf, _| {
-                    tf.set_value(default.clone());
-                    let dc = dc.clone();
-                    let d_name = d_name.clone();
-                    tf.set_on_commit(move |text, _w, _cx| {
-                        // Boolean parses trimmed text; Text properties preserve whitespace —
-                        // the engine's Text coercion keeps the string verbatim, so trimming here
-                        // would silently change the saved default (" Label " / blank defaults).
-                        let value: Value = if d_kind == "boolean" { json!(text.trim().eq_ignore_ascii_case("true")) } else { json!(text) };
-                        dc.push(Cmd {
+            _ => {}
+        }
+
+        if matches!(st.kind, "slot" | "instanceSwap") {
+            body = body.child(Self::property_form_label(tr("Preferred components")));
+            let n = st.preferred.borrow().len();
+            let shown = if n == 0 {
+                tr("No preferred components").to_string()
+            } else {
+                format!("{}: {n}", tr("Preferred components"))
+            };
+            body = body.child(Self::property_pick_row("preferred", shown, st.preferred_open.clone(), &st.cmds));
+            if st.preferred_open.get() {
+                let mut list = div()
+                    .id("prop-edit-preferred-list")
+                    .w_full()
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col();
+                for (name, id) in st.candidates.clone() {
+                    let chosen = st.preferred.borrow().contains(&id);
+                    let st2 = st.clone();
+                    list = list.child(Self::property_choice_row(name, chosen, Rc::new(move || {
+                        {
+                            let mut pinned = st2.preferred.borrow_mut();
+                            if let Some(pos) = pinned.iter().position(|p| *p == id) {
+                                pinned.remove(pos);
+                            } else {
+                                pinned.push(id);
+                            }
+                        }
+                        let ids: Vec<u64> = st2.preferred.borrow().clone();
+                        st2.cmds.push(Cmd {
                             id: "component.editProperty",
-                            params: Some(json!({ "id": owner, "name": d_name, "default": value })),
+                            params: Some(json!({
+                                "id": st2.owner,
+                                "name": st2.name.borrow().clone(),
+                                "preferred": ids,
+                            })),
                         });
-                    });
-                });
-                settings.push(Setting::Field { tab: 0, label: tr("Default").into(), field: default_field });
+                        st2.cmds.wake();
+                    })));
+                }
+                body = body.child(list);
             }
         }
-        settings.push(Setting::Caption { tab: 0, text: SharedString::from(format!("{} · {}", tr("Type"), kind)) });
-        *w.settings.borrow_mut() = settings;
-        w
+        body.into_any_element()
     }
 
     /// 「创建组件属性」弹窗（对齐 GitHub brava-group/lizard main 的
@@ -2113,10 +2537,10 @@ impl WindowState {
         let mut w = Self::base(WindowKind::ComponentPropertyCreate, tr("Create property"), cmds, Open::Anchor(anchor));
         w.width = 320.0;
         w.pad = 0.0;
-        // 42 header + 16 + 24 Name + 10 + 24 Value + Preferred(可选) + 20 + 分隔 + 32 按钮 + 16。
+        // 42 header + Type 24+6 + 16 + 24 Name + 10 + 24 Value + Preferred(可选) + 20 + 分隔 + 14 + 24 按钮 + 16。
         w.height = HEADER_H + match kind {
-            "instanceSwap" | "slot" => 226.0,
-            _ => 176.0,
+            "instanceSwap" | "slot" => 256.0,
+            _ => 206.0,
         };
 
         let name = TextField::build(cx, 178.0, move |tf, _| {
@@ -2151,9 +2575,10 @@ impl WindowState {
         w
     }
 
-    /// 「创建组件属性」专用 body —— 严格对齐 GitHub lizard main `property_create_dialog`：
-    /// Name 行 / Value 行 / Preferred 标题行(+按钮) / 分隔线 / 右对齐 Create 按钮，
-    /// 没有「类型」标签、没有 Preferred 复选框列表（那些是我之前加戏，删掉）。
+    /// 「创建组件属性」专用 body：Type（只读）/ Name / Value / Preferred / Cancel + Create。
+    ///
+    /// Figma 的「Create component property」是同样的字段顺序；类型在打开前已由 + 菜单选定，
+    /// 这里只展示，避免用户建完才发现选错类型。取消按钮走窗口自己的 dismiss 回调。
     fn property_create_body(&self, _cx: &App) -> AnyElement {
         let Some(st) = &self.prop_create else { return popover_body().into_any_element() };
         let t = tokens();
@@ -2168,9 +2593,28 @@ impl WindowState {
         };
         let mut body = popover_body().px(pt(0.0)).flex().flex_col().gap(pt(0.0));
 
+        // Type 行：只读，11 pt 次要色。
+        let type_name = match st.kind {
+            "variant" => tr("Variant"),
+            "text" => tr("Text"),
+            "boolean" => tr("Boolean"),
+            "instanceSwap" => tr("Instance swap"),
+            _ => tr("Slot"),
+        };
+        body = body.child(
+            div()
+                .h(pt(24.0))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(label(tr("Type").to_string()))
+                .child(div().text_size(pt(11.0)).text_color(rgba(t.text)).child(type_name)),
+        );
+
         // Name 行（lizard `property_form_field`）。
         body = body.child(
-            div().h(pt(24.0)).w_full().flex().flex_row().items_center().child(label(tr("Name").to_string())).child(st.name.clone()),
+            div().h(pt(24.0)).w_full().mt(pt(6.0)).flex().flex_row().items_center().child(label(tr("Name").to_string())).child(st.name.clone()),
         );
 
         // Value 行：text 输入框 / boolean 开关 / instanceSwap 下拉；variant 与 slot 没有。
@@ -2264,7 +2708,7 @@ impl WindowState {
             }
         }
 
-        // 底部：分隔线 + 14pt 间距 → 右对齐 150×24 Create 按钮 → 下方 16pt 留白（lizard 原样）。
+        // 底部：分隔线 → 右对齐 Cancel / Create 两颗 24 pt 按钮（Figma 的对话框页脚）。
         let sep = div().mt(pt(20.0)).w_full().h(px(1.0)).bg(rgba(t.border));
         body = body.child(sep);
         let cmds = self.cmds.clone();
@@ -2272,9 +2716,7 @@ impl WindowState {
         // instanceSwap 没有默认组件时引擎会驳回（`takes a component id`）：Create 先置灰。
         let ready = !matches!(st.kind, "instanceSwap") || st.instance.get().is_some();
         let create = div()
-            .mt(pt(14.0))
-            .ml(pt(154.0))
-            .w(pt(150.0))
+            .w(pt(96.0))
             .h(pt(24.0))
             .rounded(pt(5.0))
             .flex()
@@ -2305,7 +2747,39 @@ impl WindowState {
                     params: Some(json!({ "id": st.owner, "name": name, "type": st.kind, "default": default, "preferred": preferred })),
                 });
             });
-        body = body.child(create).child(div().h(pt(16.0)));
+        let close = self.dismiss.borrow().clone();
+        let cancel = div()
+            .id("component-create-cancel")
+            .w(pt(72.0))
+            .h(pt(24.0))
+            .rounded(pt(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(t.hover)))
+            .text_size(pt(11.0))
+            .text_color(rgba(t.text))
+            .child(tr("Cancel"))
+            .on_mouse_down(gpui::MouseButton::Left, move |_e, window, cx: &mut App| {
+                if let Some(close) = &close {
+                    close(window, cx);
+                }
+            });
+        body = body
+            .child(
+                div()
+                    .mt(pt(14.0))
+                    .mb(pt(16.0))
+                    .pr(pt(16.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(pt(8.0))
+                    .child(cancel)
+                    .child(create),
+            );
         body.into_any_element()
     }
 
@@ -3794,6 +4268,7 @@ impl WindowState {
     fn body_element(&mut self, cx: &mut App, window: &mut Window, body_h: f32, card_w: f32, viewport: Size<Pixels>) -> AnyElement {
         match self.kind {
             WindowKind::ComponentPropertyCreate => self.property_create_body(cx),
+            WindowKind::ComponentProperty if self.prop_edit.is_some() => self.property_edit_body(cx),
             WindowKind::Color => self.color_body(cx),
             WindowKind::CornerSmoothing => self.corner_smoothing_body(),
             WindowKind::ComponentSearch => self.list_element(cx, body_h),

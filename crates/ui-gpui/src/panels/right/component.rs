@@ -194,11 +194,10 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
         vec![add_property_button(f, c)],
     ));
 
-    // ── ① 变体属性（lizard `properties_ui` 的 variants 循环）────────────────────
-    // 行：类型图标 + 可改名 + 默认值下拉 + 展开按钮 + 删除。
-    // 展开后是**值列表**：每个值一个可改名输入框（改 → editProperty value/newValue），
-    // 末尾 + 加一个新值（addVariant property/value）。之前只做了弹窗改默认值，
-    // 值的重命名 / 新增完全没接（用户反复指出）。
+    // ── ① 变体属性（Figma `properties_ui` 的 variants 循环）────────────────────
+    // 一行：类型图标 + 可改名 + 设置（Edit property）+ 删除；值摘要画在下一行，值的改名 / 新增
+    // 全在 Edit property 窗口里（上游 `prop_edit_window`，与 Figma 一致）。之前把值列表塞在
+    // 行下展开，占满右栏、且值一多就换行成一片，窗口化后右栏只剩两行摘要。
     for (name, values) in &c.variants {
         // 默认值：默认变体（左上角）里该属性自己的值。候选值列表的顺序与默认变体无关，
         // 拿 `values.first()` 会显示一个根本不是默认变体的值（CodeRabbit PR #18）。
@@ -220,83 +219,35 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
                 paint_color: None,
             },
         );
-        let rows: Vec<(String, &'static str, Value)> = values
-            .iter()
-            .map(|v| (v.clone(), "component.editProperty", json!({ "id": owner.0, "name": name, "default": v })))
-            .collect();
-        let dd = pick_dropdown(f, default.clone(), 0.0, rows);
-        // 展开按钮（lizard `summary.settings_clicked`：切换展开，不弹窗）。
-        let expanded = f.variant_expanded.borrow().iter().any(|n| n == name);
-        let expanded_ref = f.variant_expanded.clone();
-        let toggle_name = name.clone();
-        let wake = f.cmds.clone();
-        let toggle = div()
-            .id(SharedString::from(format!("variant-expand-{name}")))
-            .size(pt(24.0))
-            .rounded(pt(5.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(expanded, |d| d.bg(rgba(t.selected_row)))
-            .when(!expanded, |d| d.hover(|s| s.bg(rgba(t.hover))))
-            .child(crate::widgets::icon::paint(Icon::Settings, rgba(t.icon), 16.0))
-            .on_mouse_down(gpui::MouseButton::Left, move |_e, _w, _cx| {
-                let mut list = expanded_ref.borrow_mut();
-                if let Some(pos) = list.iter().position(|n| n == &toggle_name) {
-                    list.remove(pos);
-                } else {
-                    list.push(toggle_name.clone());
-                }
-                drop(list);
-                wake.wake();
-            });
+        let edit = property_edit_button(
+            f,
+            owner.0,
+            name,
+            "variant",
+            default,
+            values.clone(),
+            Vec::new(),
+            Vec::new(),
+            c.component_candidates.clone(),
+        );
         let delete = icon_cmd(Icon::Minus, "component.deleteProperty", json!({ "id": owner.0, "name": name }), f, false);
         let mut line = div().flex().flex_row().items_center().gap(pt(8.0)).w_full();
         line = line
             .child(crate::widgets::icon::paint_in_slot(Icon::ComponentSet, 14.0, Some(rgba(t.text_secondary))))
             .child(div().w(px(84.0)).flex_none().child(name_edit))
-            .child(div().flex_1().min_w(px(0.0)).child(dd));
-        out.push(field_row_full_trailing(line, vec![toggle.into_any_element(), delete.into_any_element()]));
-
-        // 展开：值列表（可改名）+ 加值。
-        if expanded {
-            let mut vrow = div().flex().flex_row().flex_wrap().gap(pt(6.0)).w_full().pl(pt(22.0)).pb(pt(4.0));
-            for v in values {
-                let edit = f.row_field(
-                    cx,
-                    slot(n),
-                    v,
-                    RowEditCtx {
-                        cmd: "component.editProperty",
-                        params: json!({ "id": owner.0, "name": name, "value": v }),
-                        key: "newValue",
-                        scale: 1.0,
-                        string_value: true,
-                        paint: None,
-                        nest: None,
-                        nest_key: None,
-                        map: None,
-                        paint_color: None,
-                    },
-                );
-                vrow = vrow.child(div().w(px(86.0)).child(edit));
-            }
-            // 加值：新值名 "Value N"，避开已有值。
-            let fresh_value = (values.len() + 1..)
-                .map(|k| format!("Value {k}"))
-                .find(|cand| !values.iter().any(|v| v == cand))
-                .unwrap_or_else(|| format!("Value {}", values.len() + 1));
-            let add = icon_cmd(
-                Icon::Plus,
-                "component.addVariant",
-                json!({ "id": owner.0, "property": name, "value": fresh_value }),
-                f,
-                false,
-            );
-            vrow = vrow.child(add);
-            out.push(field_row_full(vrow));
-        }
+            .child(div().flex_1().min_w(px(0.0)));
+        out.push(field_row_full_trailing(line, vec![edit, delete.into_any_element()]));
+        // 值摘要（上游 `properties_ui` 的 "values on a line under the name, as text"）。
+        out.push(field_row_full(
+            div()
+                .pl(pt(22.0))
+                .pb(pt(2.0))
+                .text_size(pt(10.0))
+                .text_color(rgba(t.text_secondary))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(SharedString::from(values.join(", "))),
+        ));
     }
 
     // ── ② 共享属性（lizard `shared` 循环）───────────────────────────────────────
@@ -394,8 +345,17 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
             }
             _ => div().text_size(pt(11.0)).text_color(rgba(t.text_secondary)).child(SharedString::from(def.default.clone())).into_any_element(),
         };
-        let trigger = format!("component-prop-{}", def.name);
-        let settings = property_settings_button(f, &trigger, owner.0, &def.name, def.kind, def.default.clone(), def.options.clone());
+        let settings = property_edit_button(
+            f,
+            owner.0,
+            &def.name,
+            def.kind,
+            def.default.clone(),
+            Vec::new(),
+            def.options.clone(),
+            def.preferred.clone(),
+            c.component_candidates.clone(),
+        );
         let delete = icon_cmd(Icon::Minus, "component.deleteProperty", json!({ "id": owner.0, "name": def.name }), f, false);
         let mut line = div().flex().flex_row().items_center().gap(pt(8.0)).w_full();
         line = line
@@ -403,41 +363,21 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
             .child(div().w(px(84.0)).flex_none().child(name_edit))
             .child(div().flex_1().min_w(px(0.0)).child(value));
         out.push(field_row_full_trailing(line, vec![settings, delete.into_any_element()]));
-
-        // instanceSwap / slot 的 preferred 组件行（lizard `properties_ui` 里
-        // `PropDef::Slot { preferred } | InstanceSwap { preferred, .. }` 那段）：
-        // 勾选后随属性定义一起保存（`component.editProperty { preferred: [ids] }`）。
-        if matches!(def.kind, "slot" | "instanceSwap") {
-            let current_pref = def.preferred.clone();
-            let label = if current_pref.is_empty() {
-                tr("No preferred components").to_string()
-            } else {
-                format!("{} preferred", current_pref.len())
-            };
-            let mut pref_rows: Vec<(String, &'static str, Value)> = Vec::new();
-            for (cid, cname) in &c.components {
-                let on = current_pref.contains(&cid.0);
-                let mut next: Vec<u64> = current_pref.iter().filter(|x| **x != cid.0).cloned().collect();
-                if !on {
-                    next.push(cid.0);
-                }
-                pref_rows.push((
-                    format!("{}{}", if on { "✓ " } else { "" }, cname),
-                    "component.editProperty",
-                    json!({ "id": owner.0, "name": def.name, "preferred": next }),
-                ));
-            }
-            let dd = pick_dropdown(f, label, 0.0, pref_rows);
-            out.push(field_row_full(
-                div().flex().flex_row().items_center().gap(pt(8.0)).w_full().pl(pt(22.0))
-                    .child(div().text_size(pt(10.0)).text_color(rgba(t.text_secondary)).child(tr("Preferred")))
-                    .child(div().flex_1().min_w(px(0.0)).child(dd)),
-            ));
-        }
     }
 
-    // ── ③ Add variant（lizard `can_add_variant` → 按钮）────────────────────────
-    if c.can_add_variant && c.owner_is_set {
+    // 还没有任何属性：给一行说明（Figma：Add properties to make instances configurable）。
+    if c.variants.is_empty() && c.defs.iter().all(|d| d.kind == "variant") {
+        out.push(field_row_full(
+            div()
+                .pt(pt(2.0))
+                .text_size(pt(10.0))
+                .text_color(rgba(t.text_secondary))
+                .child(tr("Add properties to make instances configurable")),
+        ));
+    }
+
+    // ── ③ Add variant（Figma：独立主组件也可以，引擎会先把它包成只含自己的组件集）────
+    if c.can_add_variant {
         let add_variant = icon_cmd(
             Icon::Plus,
             "component.addVariant",
@@ -453,32 +393,48 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
     out
 }
 
-/// 属性行的设置按钮：打开通用 `WindowState::component_property` 弹窗，编辑名称/默认值。
-fn property_settings_button(
+/// 属性行的「Edit property」按钮：打开 `WindowState::component_property` 小窗。
+///
+/// 变体属性与共享属性的这一颗按钮完全一样，只有传入的属性数据不同；窗口里的 Name / Default /
+/// Values / Preferred 由 `ComponentPropertyInit` 一份数据驱动，右栏不再各写一套字段。
+#[allow(clippy::too_many_arguments)]
+fn property_edit_button(
     f: &RightFields,
-    trigger: &str,
     owner: u64,
     name: &str,
     kind: &'static str,
     default: String,
+    values: Vec<String>,
     options: Vec<(String, u64)>,
+    preferred: Vec<u64>,
+    candidates: Vec<(NodeId, String)>,
 ) -> gpui::AnyElement {
-    let trigger: String = trigger.to_string();
+    // 一个组件同时只开一个属性窗口（Figma 也是单窗）：trigger 只按 owner 区分，
+    // 换一条属性点开就替换掉旧的，改名后也不会因为 trigger 变了而出现两个窗口。
+    let trigger = format!("component-prop-{owner}");
     let is_open = f.popups().is_open(&trigger);
     let popups = f.popups();
     let cmds = f.cmds.clone();
     let name = name.to_string();
     let trig2 = trigger.clone();
-    window_open_button(&trigger, crate::widgets::Icon::Settings, is_open, move |window, cx| {
+    let candidates: Vec<(String, u64)> = candidates.iter().map(|(id, n)| (n.clone(), id.0)).collect();
+    window_open_button(&trigger, Icon::Settings, is_open, move |window, cx| {
         let top = crate::popovers::anchored_top(&trig2, window);
         let trig3 = trig2.clone();
         let popups = popups.clone();
         let cmds = cmds.clone();
-        let name = name.clone();
-        let default = default.clone();
-        let options = options.clone();
+        let init = crate::popovers::ComponentPropertyInit {
+            owner,
+            name: name.clone(),
+            kind,
+            default: default.clone(),
+            values: values.clone(),
+            options: options.clone(),
+            preferred: preferred.clone(),
+            candidates: candidates.clone(),
+        };
         open_detached_with(popups, trig3, Some(top), cx, move |anchor, cx| {
-            crate::popovers::WindowState::component_property(cmds.clone(), cx, owner, name.clone(), kind, default.clone(), options.clone(), anchor)
+            crate::popovers::WindowState::component_property(cmds.clone(), cx, init.clone(), anchor)
         })
     })
 }
