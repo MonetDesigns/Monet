@@ -105,11 +105,9 @@ fn bands_key(bands: &[figcraft_render::Band]) -> u64 {
 
 /// 提交一次整页渲染请求（内容没变、缓存又盖得住时直接短路）。
 ///
-/// **拖动期间照常提交**，不冻结底图。原工程就是这么做的：每完成一张就上台，`poll` 取最新
-/// 的那张（`latest wins`）。代价是内容可能比选框晚一两帧，换来的是**没有「必须擦掉的历史
-/// 像素」**——残影没有产生的余地。曾经的「冻结底图 + 当帧同步补丁」是为了消灭那一两帧滞后，
-/// 但它把正确性押在「每帧算准覆盖范围」上：容器 Hug 变宽又缩回、`moving` 集合中途变化、
-/// `start` 被重置，每一步算错都会留下半块残影。
+/// **拖动期间不提交**：那一刻画布自己当帧同步画整个视口（见 canvas/mod.rs 的 `drag_frame`），
+/// 一张不会晚到的图，和选框同一时刻。异步整页图在这里提交只会晚一两帧、把内容拖在选框后面。
+/// 松手后才由 `submitted = None` 强制补一张最终态的整页图。
 pub(super) fn request_render(
     app: &mut CanvasApp,
     worker: &mut Worker,
@@ -120,9 +118,8 @@ pub(super) fn request_render(
     bands: &[figcraft_render::Band],
 ) {
     let display_doc = app.display_doc.clone();
-    // 拖动期间底图冻结：被拖层由画布每帧当帧同步渲染的那一张提供（见 canvas/mod.rs 的
-    // `patch_for`）。提交异步整页图会让内容比选框晚一两帧、旧位置还会留残影；这里一张都
-    // 不提交，松手后再由 submitted=None 强制补一张。
+    // 拖动期间底图冻结：画面上那张图由 `drag_frame` 每帧当帧同步提供，这里一张都不提交，
+    // 松手后再由 `submitted = None` 强制补一张。
     if !skip.is_empty() {
         return;
     }

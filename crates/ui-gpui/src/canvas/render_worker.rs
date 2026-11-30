@@ -1511,14 +1511,13 @@ impl Renders {
         }
     }
 
-    /// 当帧同步渲染一小块**完整场景**（不是透明底的图层替身）。
+    /// 当帧同步渲染一块**完整场景**（不是透明底的图层替身）：CPU 光栅器那一路。
     ///
     /// 走与整页精修图完全相同的 `run` + `apply_wgsl_materials`：内置效果、外置材质、容器
     /// 裁剪、容器子层全都和静态画面一致，只是 `view` 缩到指定区域。每帧新建 `Retained`
-    /// 是故意的 —— 局部 view 每帧都在变，增量缓存帮不上忙。
+    /// 是故意的 —— 拖动时 view 每帧都在变，增量缓存帮不上忙。
     ///
-    /// 生产拖动已改为「底图 latest wins + `GrabAsk` 替身」，不再经过这里；本入口留给
-    /// `render_now` 之类的同步局部渲染需求，以及下方验证「局部 view 下材质子节点可见」的回归测试。
+    /// 它是 `render_whole` 在 GPU 拒绝该帧时的兜底，也供下方「局部 view 下材质子节点可见」的回归测试。
     pub fn render_patch(&mut self, job: &Job) -> Option<Done> {
         let mut retained = Retained::default();
         let mut done = guarded(&mut retained, |r| run(job, &job.view, r, false, None))?;
@@ -1527,12 +1526,12 @@ impl Renders {
         Some(done)
     }
 
-    /// Synchronously draw this job's **whole** view: GPU when it can, the CPU patch path otherwise.
+    /// Synchronously draw this job's whole view: GPU when it can, the CPU path otherwise.
     ///
     /// Used where a frame must be correct *and* on time — a drag: the async whole-page render lands
     /// one or two frames late, so the content trails the selection box and looks displaced, and a
-    /// rectangular patch would cut a material at its border. A whole viewport on the GPU is ~10 ms,
-    /// which is one pointer event's budget.
+    /// rectangular patch stitched onto a frozen base leaves an off-by-a-few-pixels seam as soon as
+    /// anything else reflows. A whole viewport on the GPU is ~6–10 ms, one pointer event's budget.
     pub fn render_whole(&mut self, job: &Job) -> Option<Done> {
         #[cfg(feature = "gpu")]
         if let Some(d) = run_gpu(job, &job.view) {
@@ -1542,8 +1541,8 @@ impl Renders {
     }
 }
 
-/// 一次局部同步渲染的作业：整页文档 + 局部 view，不抓替身、不打粗预览。
-pub(super) fn patch_job(doc: Arc<Document>, page: NodeId, view: View, bands: &[figcraft_render::Band], uid: u64) -> Job {
+/// 一次同步渲染的作业：整页文档 + 一个 view（拖动时就是整个视口），不抓替身、不打粗预览。
+pub(super) fn view_job(doc: Arc<Document>, page: NodeId, view: View, bands: &[figcraft_render::Band], uid: u64) -> Job {
     Job {
         doc,
         page,
@@ -2352,7 +2351,7 @@ mod material_foreground_tests {
     fn the_drag_patch_shows_a_material_container_children() {
         let _gpu = crate::wgsl_runner::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (doc, page) = glass_container();
-        let job = patch_job(Arc::new(doc), page, view(), &[], 1);
+        let job = view_job(Arc::new(doc), page, view(), &[], 1);
         let done = Renders::default().render_patch(&job).expect("a drag patch");
         let bgra = done.image.as_bytes(0).expect("pixels");
         // `Retained::render` 会把 view 向外吸附到整设备像素（100 → 101），行距要用真实图宽。

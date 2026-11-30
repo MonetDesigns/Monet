@@ -48,21 +48,19 @@ use crate::theme::{Tokens, doc_c32};
 use render::JobKey;
 use render_worker::{Grab, GrabAsk, Renders, Worker};
 
-/// 拖动补丁：一张**当帧同步渲染的局部完整场景**，盖在冻结的整页贴图之上。
+/// 拖动中屏幕上那张图：**当帧同步渲染的整个视口**，盖在冻结的整页贴图之上。
 ///
-/// 它同时做两件事：用不透明的场景把底图里「被拖图层还停在旧位置」的那一份盖掉（不必再
-/// 异步挖空整页），并按当前文档把图层连同**所有效果**画在新位置。走的是和静态画面完全相同
-/// 的渲染管线，所以内置阴影/模糊、外置 WGSL 材质、容器的子节点与 frame 裁剪都在，不会丢、
-/// 也不会慢半帧。
+/// 早先是「冻结底图 + 一块矩形补丁」。补丁要盖住「旧位置 ∪ 新位置」，可屏幕是被补丁和底图
+/// 两张图拼出来的，只要范围、贴图位置、小数缩放三者差一点，接缝上就留一块错位的像素——
+/// 容器重排、hug 变宽又缩回、兄弟换位，每次都换一种形式冒出来。现在整帧一张图：
+/// 没有拼接就没有接缝。图按当前文档画，内置阴影/模糊、外置 WGSL 材质、容器裁剪都在。
 pub struct Live {
     pub image: Arc<RenderImage>,
-    /// 这张补丁覆盖的页面矩形（`x0 y0 x1 y1`）。
+    /// 这张图覆盖的页面矩形（`x0 y0 x1 y1`），拖动期间就是整个视口。
     pub page: [f64; 4],
-    /// 拖动开始时被拖图层的包围盒：每帧的补丁都要把它包进来，旧残影才擦得干净。
-    pub start: [f64; 4],
     /// 这次拖动抓的是哪几层：中途换了选中就作废重来，别把两组图层的旧位置糊在一起。
     pub ids: Vec<NodeId>,
-    /// 松手时提交的那张整页渲染序号：它上台之前补丁要一直留着，否则图层会闪没。
+    /// 松手时提交的那张整页渲染序号：它上台之前这张图要一直留着，否则图层会闪没。
     pub release_seq: Option<u64>,
 }
 
@@ -92,12 +90,8 @@ pub struct CanvasState {
     pub(crate) dragging: bool,
     /// 拖动中被拖层的透明底替身：底图跳过这些层，它按当前位置的偏移贴上去。
     pub(crate) drag_grab: Option<Grab>,
-    /// 拖动中盖在整页贴图之上的局部场景补丁（见 [`Live`]）。
+    /// 拖动中盖在整页贴图之上的整视口当帧图（见 [`Live`]）。
     pub live: Option<Live>,
-    /// 本次拖动开始时的包围盒：补丁每帧都要盖住它，旧位置才不会留在冻结底图上成残影。
-    /// 与 `Live` 解耦 —— 拖进容器 / 自动布局重排时 `moving` 会被 `affected_root` 提升，
-    /// `live` 因此重建；只把起点存在 `Live.start` 里，那一刻起点就丢了。
-    pub(crate) drag_start: Option<[f64; 4]>,
     /// UI 线程自己的材质合成器，供当帧同步的局部渲染用（不与渲染线程抢设备）。
     /// 生产拖动走 worker 的 `GrabAsk` 替身，不占用它；只有文档里真的绑了外置材质
     /// 才会惰性创建 wgpu 设备。
@@ -135,7 +129,6 @@ impl Default for CanvasState {
             dragging: false,
             drag_grab: None,
             live: None,
-            drag_start: None,
             patch_renders: None,
             want_view: None,
             render_work: None,
@@ -233,7 +226,7 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
         .unwrap_or(t.canvas);
     app.canvas.page = bg;
 
-    // 拖动中的图层：整页贴图冻住不动，画布当帧自己重绘那一小块完整场景（见 `patch_for`）。
+    // 拖动中的图层：整页贴图冻住不动，画布当帧自己把整个视口重画一遍（见 `drag_frame`）。
     // 平移、拉伸、旋转一律每帧重算 —— 图层像素本来就在变，位图平移那套会跟效果脱节。
     let (mut moving, mut redraw) =
         app.session.tool.live_layers().map(|(ids, draw)| (ids, draw == figcraft_engine::LiveDraw::Reshape)).unwrap_or_default();
@@ -259,19 +252,13 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
         redraw |= r;
     }
     // 拉伸会重排父级与兄弟：把被拉的那一层所在的、会随它变化的框（自动布局父级、跟随子级的组）
-    // 并进 `moving`，补丁于是重绘整个受影响的框，父级 hug、兄弟位移都与选框同一帧。
-    // 旋转不重排（引擎 `live_reflows()` 只对 Resize 为真），`moving` 只含被转的几层；
-    // 每帧按当前变换重绘局部场景，不需要旧替身那套 reshape 标志与手工裁剪。
+    // 并进 `moving`（整帧画时它们本来就在同一张图里，这里只是让「拖动中」这个状态认得它们）。
+    // 旋转不重排（引擎 `live_reflows()` 只对 Resize 为真），`moving` 只含被转的几层。
     //
     // 拖入/重排自动布局（Move）同样每帧 reflow 兄弟：引擎 `drag.rs` 在 live 阶段就 `reparent` 并把
-    // 被拖层插入目标容器的 `children`，auto layout 随即把兄弟推到新位置。但 Move 走
-    // `LiveDraw::Translate`、`live_reflows()` 为假，`moving` 因此只含被拖层，`moving_bounds` 只盖它
-    // 自己——被推动的兄弟「旧位置」留在冻结底图上成残影、「新位置」落在补丁外直接不显示，就是
-    // 「拖进自动布局有东西不渲染」的根因。引擎每帧把插入指示线写进 `overlay.insert_line`，它是
-    // 「正处于 auto-layout flow」的可靠信号（同容器内重排时 `drop_target` 为 None 但 insert_line 仍
-    // 为 Some，所以必须用它、不能用 drop_target）。此时和 Resize 一样提升 `affected_root`：被拖层
-    // 的 parent 已被 reparent 成目标容器（同容器重排则本就是它），沿父链爬到该容器，补丁整块重绘，
-    // 兄弟的旧/新位一次盖全，与选框同一帧。
+    // 被拖层插入目标容器的 `children`，auto layout 随即把兄弟推到新位置。引擎每帧把插入指示线写进
+    // `overlay.insert_line`，它是「正处于 auto-layout flow」的可靠信号（同容器内重排时
+    // `drop_target` 为 None 但 insert_line 仍为 Some，所以必须用它、不能用 drop_target）。
     let dragging_into_flow = !redraw && app.session.tool.overlay.insert_line.is_some();
     if (redraw && app.session.tool.live_reflows() || dragging_into_flow)
         && let Ok(ds) = app.session.ds()
@@ -286,18 +273,12 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
         moving = roots;
     }
     let moving_bounds = if moving.is_empty() { None } else { app.session.ds().ok().and_then(|ds| ds.doc.bounds_of(&moving)) };
-    // 新一次拖动：旧补丁记的「起始位置」不属于这次操作，作废重来；同一次拖动的连续帧保留
-    // `start`，旧位置的残影才一直被盖住。松手后补丁留到新的整页贴图上台（见文件末尾）。
     let was_dragging = app.canvas.dragging;
     let released = was_dragging && moving.is_empty();
     if !moving.is_empty() {
-        // 新一次拖动才作废起点；同一次拖动里 `moving` 怎么变都保留（见 `drag_start_rect`）。
-        if !was_dragging {
-            app.canvas.drag_start = None;
-        }
         let changed = app.canvas.live.as_ref().is_some_and(|l| l.ids != moving);
         if !was_dragging || changed {
-            // 换下来的补丁要显式进 retired，否则一直占着 GPUI 的 sprite atlas。
+            // 换下来的图要显式进 retired，否则一直占着 GPUI 的 sprite atlas。
             if let Some(old) = app.canvas.live.take() {
                 app.canvas.retired.push(old.image);
             }
@@ -314,21 +295,14 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
     handles::update_hover(app);
     let bands = handles::bands_for_render(app);
 
-    // 局部场景补丁：每帧**当帧同步**渲染「旧位置 ∪ 新位置 + 效果余量」那一块不透明的完整场景。
-    // 它和整页贴图走同一条渲染管线（内置效果、外置 WGSL 材质、容器裁剪与子节点都在），所以
-    // 效果与选框天然同一帧；底图里停在旧位置的那份被这块不透明场景直接盖掉，无需异步挖空。
-    if let Some(b) = moving_bounds {
-        // 起点按「整次拖动」记，不随 `moving` 集合变化：拖进容器时 `dragging_into_flow`
-        // 把 moving 提升成容器根，`live` 会重建；若这里回退到当前包围盒，补丁就不再
-        // 覆盖拖出位置，冻结底图上那份旧影像就成了残影。
-        let start = drag_start_rect(app.canvas.drag_start, b, !was_dragging);
-        app.canvas.drag_start = Some(start);
-        if let Some((image, page)) = patch_for(app, ppp, &moving, start, b, &bands) {
-            if let Some(old) = app.canvas.live.take() {
-                app.canvas.retired.push(old.image);
-            }
-            app.canvas.live = Some(Live { image, page, start, ids: moving.clone(), release_seq: None });
+    // 拖动中的画面：每帧**当帧同步**画完整个视口。一张图，和选框同一时刻，没有拼接。
+    if moving_bounds.is_some()
+        && let Some((image, page)) = drag_frame(app, ppp, &bands)
+    {
+        if let Some(old) = app.canvas.live.take() {
+            app.canvas.retired.push(old.image);
         }
+        app.canvas.live = Some(Live { image, page, ids: moving.clone(), release_seq: None });
     }
 
     // 拖动期间底图完全冻结（render::request_render 见 moving 非空直接返回）；
@@ -425,7 +399,7 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
     draw_overlays(app, &mut painter, t, renaming);
 
     // 拖动补丁按它这一帧覆盖的页面矩形摆放：不透明的完整场景同时擦掉旧位置、画出新位置。
-    // 裁剪不再手工套 —— 补丁本身就是渲染器按当前文档（含 frame clip）画出来的。
+    // 裁剪不再手工套 —— 这张图本身就是渲染器按当前文档（含 frame clip）画出来的整帧。
     let live = app.canvas.live.as_ref().map(|l| {
         let p0 = app.to_screen(l.page[0], l.page[1]);
         let p1 = app.to_screen(l.page[2], l.page[3]);
@@ -433,14 +407,13 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
         (l.image.clone(), r, None)
     });
 
-    // 松手后不立刻丢掉补丁：等那张含最终位置的整页贴图真的上台再丢，否则图层会闪一下。
-    // `!in_flight()` 是兜底 —— 万一那张图被 `shows()` 拒掉，不能把补丁永远挂在画布上。
+    // 松手后不立刻丢掉拖动帧：等那张含最终位置的整页贴图真的上台再丢，否则图层会闪一下。
+    // `!in_flight()` 是兜底 —— 万一那张图被 `shows()` 拒掉，不能把它永远挂在画布上。
     let release_seq = app.canvas.live.as_ref().and_then(|l| l.release_seq);
     if let Some(seq) = release_seq
         && (app.canvas.tex_seq >= seq || !worker.in_flight())
     {
         app.canvas.live = None;
-        app.canvas.drag_start = None;
     }
 
     let retired = std::mem::take(&mut app.canvas.retired);
@@ -487,12 +460,12 @@ pub(crate) fn draw_overlays(app: &mut CanvasApp, painter: &mut Painter, t: &Toke
         return;
     }
     // 叠加层与画面必须同基准，但「画面由谁提供」分三种情况：
-    // · 静态、没有当帧补丁：画面就是台上那张整页贴图，用它的文档（与源文档同源）。
-    // · 拖动中 / 松手后补丁未撤：`request_render` 把整页贴图完全冻结，画面由 `patch_for`
+    // · 静态、没有拖动帧：画面就是台上那张整页贴图，用它的文档（与源文档同源）。
+    // · 拖动中 / 松手后拖动帧未撤：`request_render` 把整页贴图完全冻结，画面由 `drag_frame`
     //   每帧当帧重绘。此时若还绑 `tex_doc`，选框会钉死在拖动开始那一版，内容却每帧
     //   在动 —— 实测「框不会动、内容会动」正是这里。
     // · Motion 预览 / 播放：`display_doc` 每帧新建，贴图是后台上一帧，绑 `tex_doc`
-    //   会让选框慢一帧；渲染请求、补丁与其余叠加层都读本帧文档，选框必须跟它们一致。
+    //   会让选框慢一帧；渲染请求、拖动帧与其余叠加层都读本帧文档，选框必须跟它们一致。
     let shown = app.session.ds().map(|ds| (ds.uid, ds.page)).ok();
     let tex_doc = overlay_texture_doc(&app.canvas, shown, app.display_doc.is_some(), app.canvas.live.is_some());
     let display_doc = app.display_doc.clone();
@@ -581,127 +554,42 @@ pub const MAX_TEXTURE_SIDE: u32 = 8_192;
 /// 一页缓冲在链路里同时存在好几份（Retained、转换副本、GPUI 纹理），没有上限时峰值能到 GB。
 pub const MAX_CANVAS_PIXELS: u64 = 12_000_000;
 
-/// 一张拖动补丁的像素上限（4MP ≈ 16MB）。补丁每帧重建，拖得很远时矩形会接近整页，
-/// 超过就降渲染分辨率：按页面矩形贴上去只是略糊，不会错位。
-const MAX_PATCH_PIXELS: f64 = 4_000_000.0;
-
-/// 本帧补丁要盖住的拖动起点：同一次拖动全程保留，哪怕 `moving` 被提升成容器根、
-/// `Live` 被重建；只有新手势才用当前包围盒重新记。抽成纯函数便于回归。
-fn drag_start_rect(prev: Option<[f64; 4]>, now: figcraft_geom::Rect, new_gesture: bool) -> [f64; 4] {
-    let fresh = [now.x0, now.y0, now.x1, now.y1];
-    if new_gesture { fresh } else { prev.unwrap_or(fresh) }
-}
-
-/// 补丁要覆盖的页面矩形：起始包围盒 ∪ 当前包围盒 + 效果余量，再裁到可见视口。
-/// 两块都包住是关键 —— 少包旧位置就留下原地残影，少包新位置就把效果切掉半个。
-fn patch_rect(start: [f64; 4], now: figcraft_geom::Rect, pad: f64, visible: [f64; 4]) -> Option<[f64; 4]> {
-    let r = [
-        (start[0].min(now.x0) - pad).max(visible[0]),
-        (start[1].min(now.y0) - pad).max(visible[1]),
-        (start[2].max(now.x1) + pad).min(visible[2]),
-        (start[3].max(now.y1) + pad).min(visible[3]),
-    ];
-    (r[2] - r[0] >= 0.5 && r[3] - r[1] >= 0.5).then_some(r)
-}
-
-fn patch_for(
-    app: &mut CanvasApp,
-    ppp: f32,
-    moving: &[NodeId],
-    start: [f64; 4],
-    now: figcraft_geom::Rect,
-    bands: &[figcraft_render::Band],
-) -> Option<(Arc<RenderImage>, [f64; 4])> {
+/// 拖动中的一帧：**当帧同步**画完整个视口，返回这张图与它覆盖的页面矩形。
+///
+/// 这里原来是「冻结底图 + 当帧矩形补丁」。补丁是底图之上再贴一块不透明的新场景，正确性全押在
+/// 「范围算准」和「贴的位置/比例和底图一致」上：容器重排把兄弟推出框外、容器 hug 变宽又缩回、
+/// 补丁图与底图的小数缩放差一点点，都会在接缝上留下一块错位的像素。它一次又一次地以
+/// 「拖动时周围一块区域不对」的形式冒出来，每次都要重新判断是哪一种。
+///
+/// 整帧画就没有接缝可言：一张图、一个光栅器、和选框同一时刻。代价是一次指针事件 6–12 ms
+/// （1610×1443，本机；实测普通拖动 5.6–6.0 ms），和材质页、重排帧同价，换掉的是这一整类问题。
+///
+/// `bands` 照旧交给渲染：带子的边缘要和子层的边缘是同一条线（见 `handles::bands_for_render`）。
+/// 代价是带子非空时 `run_gpu` 让路、这一帧走 CPU——只在拖 padding / gap 手柄时发生，
+/// 与"鼠标悬停在带子上"那一路同价。要让带子帧也回 GPU，得把带子挪进叠加层，那是另一刀。
+fn drag_frame(app: &mut CanvasApp, ppp: f32, bands: &[figcraft_render::Band]) -> Option<(Arc<RenderImage>, [f64; 4])> {
     let display_doc = app.display_doc.clone();
     let Ok(ds) = app.session.ds() else { return None };
-    let zoom = ds.view.zoom.max(1e-6);
-    // 阴影 / 模糊 / 材质折射会越过几何包围盒：按效果 reach 与屏幕像素留一圈。
-    let mut pad = 64.0 / zoom;
-    for id in moving {
-        if let Some(n) = ds.doc.node(*id) {
-            for e in &n.effects {
-                pad = pad.max(e.reach() * 1.5 + 24.0 / zoom);
-            }
-            // 外置 WGSL 材质的折射 / 霜化会越过几何边界，按屏幕像素再多留一圈。
-            if n.plugin_data.contains_key(crate::wgsl_material::BINDING_KEY) {
-                pad = pad.max(96.0 / zoom);
-            }
-        }
-    }
-    let (ox, oy) = ds.view.origin();
-    let visible = [ox, oy, ox + f64::from(app.canvas.rect.width()) / zoom, oy + f64::from(app.canvas.rect.height()) / zoom];
-    let Some(rect) = patch_rect(start, now, pad, visible) else { return None };
     let doc = display_doc.unwrap_or_else(|| ds.doc.clone());
     let page = ds.page;
     let uid = ds.uid;
 
-    // 材质页不补丁：整帧重画（`request_render` 那侧会在这一步提交）。补丁是「冻结底图上的
-    // 一块不透明新场景」，而材质要读它下面那一帧的像素——补丁边界上必然断，旧位置又留在
-    // 底图上，旋转后拉伸时就成了整块内容被白边切开、跟着指针抽动。
-    //
-    // 拖进 / 拖出自动布局时同理，只是断的不是材质而是**别人的位置**：容器里的兄弟换位、
-    // 容器自己 hug 变宽又缩回，都发生在被拖层的包围盒之外。补丁只盖住被拖层的老/新范围，
-    // 兄弟挪走的那一块仍是底图上的旧像素——看起来就是「拖的过程中局部像素错位」。这一次
-    // 不去猜"到底动了哪几块"，整帧一起画。
-    #[cfg(feature = "gpu")]
-    let rearranging = {
-        let overlay = &app.session.tool.overlay;
-        let layout_parent = |id: &NodeId| {
-            ds.doc
-                .node(*id)
-                .and_then(|n| n.parent)
-                .and_then(|p| ds.doc.node(p))
-                .is_some_and(|p| p.layout.is_some())
-        };
-        overlay.drop_target.is_some()
-            || overlay.insert_line.is_some()
-            || overlay.drop_cell.is_some()
-            || moving.iter().any(layout_parent)
-    };
-    #[cfg(feature = "gpu")]
-    if rearranging || render_worker::page_is_material_only(&doc, page) {
-        // 但也不能交给异步整帧：那张图晚一到两帧才上台，拖进自动布局容器时内容会落后选框
-        // 一小截（看起来就是「有轻微位移」「内容物和选框对不上」）。这一帧**当帧同步**画完
-        // 整个视口——GPU 大约 10 ms，一次指针事件付得起，画面只有一张图、和选框同一时刻。
-        let zoom = ds.view.zoom.max(1e-6);
-        let (ox, oy) = ds.view.origin();
-        let mut scale = zoom * f64::from(ppp);
-        let mut w = (app.canvas.rect.width() * ppp).ceil().max(1.0) as u32;
-        let mut h = (app.canvas.rect.height() * ppp).ceil().max(1.0) as u32;
-        let pixels = u64::from(w) * u64::from(h);
-        if pixels > MAX_CANVAS_PIXELS {
-            let k = (MAX_CANVAS_PIXELS as f64 / pixels as f64).sqrt();
-            scale *= k;
-            w = (f64::from(w) * k).ceil().max(1.0) as u32;
-            h = (f64::from(h) * k).ceil().max(1.0) as u32;
-        }
-        let view = View { origin: (ox, oy), scale, width: w, height: h };
-        let job = render_worker::patch_job(doc, page, view, &[], uid);
-        let renders = app.canvas.patch_renders.get_or_insert_with(Renders::default);
-        let done = renders.render_whole(&job)?;
-        let v = &done.view;
-        let sz = done.image.size(0);
-        let (iw, ih) = (u32::from(sz.width), u32::from(sz.height));
-        let page_rect = [v.origin.0, v.origin.1, v.origin.0 + f64::from(iw) / v.scale, v.origin.1 + f64::from(ih) / v.scale];
-        return Some((done.image, page_rect));
-    }
-
+    let zoom = ds.view.zoom.max(1e-6);
+    let (ox, oy) = ds.view.origin();
     let mut scale = zoom * f64::from(ppp);
-    // 单边不得超过纹理上限：先按边长收尺度，再按面积收，避免把补丁硬截断成缺一块。
-    let side = f64::from(MAX_TEXTURE_SIDE);
-    scale = scale.min(side / (rect[2] - rect[0])).min(side / (rect[3] - rect[1]));
-    let size = |k: f64| (((rect[2] - rect[0]) * k).ceil().max(1.0) as u32, ((rect[3] - rect[1]) * k).ceil().max(1.0) as u32);
-    let (mut w, mut h) = size(scale);
-    let area = f64::from(w) * f64::from(h);
-    if area > MAX_PATCH_PIXELS {
-        scale *= (MAX_PATCH_PIXELS / area).sqrt();
-        (w, h) = size(scale);
+    let mut w = (app.canvas.rect.width() * ppp).ceil().max(1.0) as u32;
+    let mut h = (app.canvas.rect.height() * ppp).ceil().max(1.0) as u32;
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_CANVAS_PIXELS {
+        let k = (MAX_CANVAS_PIXELS as f64 / pixels as f64).sqrt();
+        scale *= k;
+        w = (f64::from(w) * k).ceil().max(1.0) as u32;
+        h = (f64::from(h) * k).ceil().max(1.0) as u32;
     }
-    let view = View { origin: (rect[0], rect[1]), scale, width: w, height: h };
-    let job = render_worker::patch_job(doc, page, view, bands, uid);
+    let view = View { origin: (ox, oy), scale, width: w, height: h };
+    let job = render_worker::view_job(doc, page, view, bands, uid);
     let renders = app.canvas.patch_renders.get_or_insert_with(Renders::default);
-    let done = renders.render_patch(&job)?;
-    // `Retained::render` 会把 view 吸附到整设备像素，图上台的位置要用它返回的 view 与真实图尺寸。
+    let done = renders.render_whole(&job)?;
     let v = &done.view;
     let sz = done.image.size(0);
     let (iw, ih) = (u32::from(sz.width), u32::from(sz.height));
@@ -711,9 +599,8 @@ fn patch_for(
 
 /// 拉伸 `id` 时，它的父级与兄弟也会跟着变：返回**最小的那个把它们全包住**的图层——从 `id`
 /// 往上爬，只要父级是自动布局（会重排子层）或跟随子级定尺寸的组（`bounds_follow_children`）
-/// 就继续爬。补丁按这个框的包围盒重绘整块场景，父级 hug 与兄弟位移就和选框同一帧。
-/// 旋转不走这里（引擎 `live_reflows()` 只对 Resize 为真）：它只改自己的几何，
-/// `moving` 就只含这几层，补丁范围由 `start ∪ now` 决定，不必把框外内容无谓包进来。
+/// 就继续爬。整帧画时它们本来就在同一张图里，这里只是让工具栏知道这次拖动还牵动了谁。
+/// 旋转不走这里（引擎 `live_reflows()` 只对 Resize 为真）：它只改自己的几何。
 fn affected_root(doc: &Document, id: NodeId) -> NodeId {
     let mut root = id;
     let mut cur = doc.node(id).and_then(|n| n.parent);
@@ -726,38 +613,6 @@ fn affected_root(doc: &Document, id: NodeId) -> NodeId {
         cur = pn.parent;
     }
     root
-}
-
-#[cfg(test)]
-mod drag_start_tests {
-    use super::{drag_start_rect, patch_rect};
-    use figcraft_geom::Rect;
-
-    /// 拖进容器时 `moving` 被 `affected_root` 提升成整个容器。起点不能跟着变，
-    /// 否则补丁只覆盖容器，拖出位置留在冻结底图上就是「残影」。
-    #[test]
-    fn start_survives_a_change_of_moving_layers() {
-        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
-        let start = drag_start_rect(None, a, true);
-        assert_eq!(start, [0.0, 0.0, 10.0, 10.0]);
-        let container = Rect::new(100.0, 100.0, 300.0, 300.0);
-        assert_eq!(drag_start_rect(Some(start), container, false), start, "同一手势不能丢起点");
-        // 新一次拖动才重置。
-        assert_eq!(drag_start_rect(Some(start), container, true), [100.0, 100.0, 300.0, 300.0]);
-    }
-
-    #[test]
-    fn patch_keeps_covering_the_old_position_after_reparent() {
-        let start = [0.0, 0.0, 10.0, 10.0];
-        let now = Rect::new(200.0, 200.0, 260.0, 260.0);
-        let visible = [-1000.0, -1000.0, 1000.0, 1000.0];
-        let r = patch_rect(start, now, 4.0, visible).expect("两个位置都要在补丁里");
-        assert!(r[0] <= 0.0 && r[1] <= 0.0, "旧位置没被盖住: {r:?}");
-        assert!(r[2] >= 260.0 && r[3] >= 260.0, "新位置没被盖住: {r:?}");
-        // 起点丢失（回退成当前包围盒）时，旧位置确实落到补丁外 —— 复现那个残影。
-        let lost = patch_rect([now.x0, now.y0, now.x1, now.y1], now, 4.0, visible).unwrap();
-        assert!(lost[0] > 0.0, "起点丢失时旧位置不再被覆盖");
-    }
 }
 
 #[cfg(test)]
