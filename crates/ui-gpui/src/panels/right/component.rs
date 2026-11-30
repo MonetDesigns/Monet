@@ -289,7 +289,7 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
         let value: gpui::AnyElement = match def.kind {
             "boolean" => {
                 let on = def.default == tr("True");
-                checkbox_cmd(on, "component.editProperty", json!({ "id": owner.0, "name": def.name, "default": !on }), f)
+                checkbox_cmd(on, false, "component.editProperty", json!({ "id": owner.0, "name": def.name, "default": !on }), f)
             }
             "text" => f
                 .row_field(
@@ -566,6 +566,21 @@ fn instance_section(
     n: &mut usize,
 ) -> PanelSection {
     let t = tokens();
+    // 多选实例：只出共有的属性；主组件 / Overrides / Detach 都是单实例操作，多选时不画。
+    if c.multi {
+        let mut sec = PanelSection::new(SharedString::from(c.title));
+        if c.props.is_empty() {
+            sec = sec.child(field_row_full(
+                div().text_size(pt(11.0)).text_color(rgba(t.text_secondary)).child(tr("No shared properties")),
+            ));
+        } else {
+            sec = sec.child(sublabel_row(tr("Properties")));
+            for p in &c.props {
+                sec = sec.child(instance_prop_row(f, d, c, None, cx, n, p));
+            }
+        }
+        return sec;
+    }
     let reset = icon_cmd(Icon::Rotate, "component.resetInstance", json!({}), f, false);
     // lizard `instance_ui` 头部：Dots 菜单（Go to main / Push changes / Restore / Reset / Detach）
     // + Detach + Reset。之前只有 Reset / Detach，pushChanges 完全没有入口。
@@ -661,12 +676,13 @@ fn instance_prop_row(
     let control: gpui::AnyElement = match p.kind {
         "boolean" => checkbox_cmd(
             p.value == "true",
+            p.mixed,
             "instance.setProperties",
             json!({ "ids": ids.clone(), "properties": { p.name.clone(): p.value != "true" } }),
             f,
         ),
-        "text" => f
-            .row_field(
+        "text" => {
+            let field = f.row_field(
                 cx,
                 slot(n),
                 &p.value,
@@ -682,8 +698,12 @@ fn instance_prop_row(
                     map: None,
                     paint_color: None,
                 },
-            )
-            .into_any_element(),
+            );
+            // Mixed：输入框留空、用 placeholder 提示（提交空串不改任何实例，见引擎 coerce）。
+            let placeholder = if p.mixed { tr("Mixed") } else { "" };
+            field.update(cx, |te, _| te.set_placeholder(placeholder));
+            field.into_any_element()
+        }
         "variant" => {
             let rows: Vec<(String, &'static str, Value)> = p
                 .options
@@ -692,7 +712,8 @@ fn instance_prop_row(
                     (label.clone(), "instance.setProperties", json!({ "ids": ids.clone(), "properties": { p.name.clone(): value.clone() } }))
                 })
                 .collect();
-            pick_dropdown(f, p.value.clone(), 0.0, rows).into_any_element()
+            let shown = if p.mixed { tr("Mixed").to_string() } else { p.value.clone() };
+            pick_dropdown(f, shown, 0.0, rows).into_any_element()
         }
         // swap：带搜索的组件列表（lizard `swap_picker` / `comp_search`）。组件多时
         // 平铺下拉根本没法用（图标库几百个组件），所以换成搜索窗。
@@ -999,7 +1020,7 @@ fn slot_fill_control(f: &RightFields, c: &ComponentData, p: &ComponentProp) -> g
 
 /// 布尔属性的勾选框（lizard `widgets::checkbox`）：方框 + 勾 + True/False。
 /// GPUI 没有通用 checkbox 控件，这里按项目现有图标按钮的尺寸画一个。
-fn checkbox_cmd(on: bool, cmd: &'static str, params: Value, f: &RightFields) -> gpui::AnyElement {
+fn checkbox_cmd(on: bool, mixed: bool, cmd: &'static str, params: Value, f: &RightFields) -> gpui::AnyElement {
     let cmds = f.cmds.clone();
     let t = tokens();
     div()
@@ -1020,9 +1041,16 @@ fn checkbox_cmd(on: bool, cmd: &'static str, params: Value, f: &RightFields) -> 
                 .justify_center()
                 .when(on, |d| d.bg(rgba(t.accent)))
                 .when(!on, |d| d.border_1().border_color(rgba(t.border)))
-                .when(on, |d| d.child(crate::widgets::icon::paint(Icon::Check, rgba(t.text), 10.0))),
+                .when(on && !mixed, |d| d.child(crate::widgets::icon::paint(Icon::Check, rgba(t.text), 10.0)))
+                .when(mixed, |d| d.child(crate::widgets::icon::paint(Icon::Minus, rgba(t.text), 10.0))),
         )
-        .child(div().text_size(pt(11.0)).text_color(rgba(t.text)).child(SharedString::from(if on { tr("True") } else { tr("False") })))
+        .child(div().text_size(pt(11.0)).text_color(rgba(t.text)).child(SharedString::from(if mixed {
+            tr("Mixed")
+        } else if on {
+            tr("True")
+        } else {
+            tr("False")
+        })))
         .into_any_element()
 }
 

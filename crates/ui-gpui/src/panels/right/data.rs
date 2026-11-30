@@ -947,6 +947,9 @@ pub struct ComponentProp {
     pub slot_edited: bool,
     /// slot 当前内容层数（`slot_edited` 时用于 "N layers" 文案）。
     pub slot_layers: usize,
+    /// 多选实例时这一行的值在各实例间不一致（Figma 的 Mixed）：控件显示 Mixed、不预填；
+    /// 一改就按整个选区写。单选实例时恒为 false。
+    pub mixed: bool,
 }
 
 /// Component / Instance 面板（egui `component_panel::instance_section`）。
@@ -981,6 +984,10 @@ pub struct ComponentData {
     // ── 变体面板（对照 lizard-main `component_panel.rs::variant_ui`）──────────────
     /// 实例自身的节点 id（`main_id` 是主组件；More 菜单的命令要作用在实例上）。
     pub instance_id: Option<NodeId>,
+    /// 多选实例：`props` 是各实例**共有**的属性，值不同的标 `mixed`；命令不带 `ids`，
+    /// 由引擎按整个选区写（`instance.setProperties` 的 ids 可省，见 req_targets）。
+    /// 多选时右栏只显示属性行，不显示主组件 / Overrides / Detach 这些单实例操作。
+    pub multi: bool,
     /// 实例里「暴露属性」的嵌套实例：节点 id + 名字 + 它们各自的属性（lizard `exposed_copies`）。
     /// id 必须留着：属性命令要打在**那一个嵌套副本**上，否则会写到外层实例的同名属性。
     pub exposed_instances: Vec<(NodeId, String, Vec<ComponentProp>)>,
@@ -1070,6 +1077,7 @@ pub fn read_props_of_instance(doc: &Document, instance: NodeId, components: &[(N
                 slot_id: None,
                 slot_edited: false,
                 slot_layers: 0,
+                mixed: false,
             });
         }
     }
@@ -1088,6 +1096,7 @@ pub fn read_props_of_instance(doc: &Document, instance: NodeId, components: &[(N
                 slot_id: None,
                 slot_edited: false,
                 slot_layers: 0,
+                mixed: false,
             }),
             figcraft_doc::PropDef::Text { .. } => out.push(ComponentProp {
                 name: k.clone(),
@@ -1098,6 +1107,7 @@ pub fn read_props_of_instance(doc: &Document, instance: NodeId, components: &[(N
                 slot_id: None,
                 slot_edited: false,
                 slot_layers: 0,
+                mixed: false,
             }),
             figcraft_doc::PropDef::InstanceSwap { preferred, .. } => {
                 let options = preferred
@@ -1115,6 +1125,7 @@ pub fn read_props_of_instance(doc: &Document, instance: NodeId, components: &[(N
                     slot_id: None,
                     slot_edited: false,
                     slot_layers: 0,
+                    mixed: false,
                 });
             }
             figcraft_doc::PropDef::Slot { preferred, .. } => {
@@ -1130,6 +1141,7 @@ pub fn read_props_of_instance(doc: &Document, instance: NodeId, components: &[(N
                     slot_id,
                     slot_edited: edited,
                     slot_layers: layers,
+                    mixed: false,
                 });
             }
             figcraft_doc::PropDef::Variant { .. } => {}
@@ -1210,6 +1222,10 @@ pub fn read_binding(doc: &Document, ids: &[NodeId]) -> Option<BindingData> {
 /// 读 Component 面板的数据。
 pub fn read_component(doc: &Document, ids: &[NodeId]) -> Option<ComponentData> {
     use figcraft_engine::components;
+    // 多选实例：只显示它们共有的属性，一改写到全部（上游 `shared_props` / #2013 之后的行为）。
+    if ids.len() > 1 {
+        return read_instances(doc, ids);
+    }
     let [id] = ids else { return None };
     let n = doc.node(*id)?;
     match &n.kind {
@@ -1249,6 +1265,7 @@ pub fn read_component(doc: &Document, ids: &[NodeId]) -> Option<ComponentData> {
                 own_variant_props: Vec::new(),
                 variant_conflicts: Vec::new(),
                 can_add_variant: false,
+                multi: false,
             };
             // 主组件（或变体集）的描述。
             out.description = [Some(*component), set]
@@ -1351,6 +1368,88 @@ pub fn read_component(doc: &Document, ids: &[NodeId]) -> Option<ComponentData> {
         }
         _ => None,
     }
+}
+
+/// 多选实例的右栏数据：所有选中的都必须是实例，`props` 取它们的交集。
+///
+/// 多选时不画主组件行 / 描述 / Overrides / Detach（那些是单实例操作）：`main_id` 只留给
+/// 需要主组件的地方兜底，`main_name` 在不同主组件时显示 Mixed。
+fn read_instances(doc: &Document, ids: &[NodeId]) -> Option<ComponentData> {
+    let first = *ids.first()?;
+    let figcraft_doc::NodeKind::Instance { component, .. } = doc.node(first).map(|n| &n.kind)? else { return None };
+    if !ids.iter().all(|id| matches!(doc.node(*id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Instance { .. }))) {
+        return None;
+    }
+    let components = list_components(doc);
+    let same_main = ids
+        .iter()
+        .all(|id| matches!(doc.node(*id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Instance { component: c, .. }) if c == component));
+    let main_name = if same_main {
+        doc.node(*component).map(|n| n.name.clone()).unwrap_or_else(|| tr("Main component deleted").into())
+    } else {
+        tr("Mixed").to_string()
+    };
+    Some(ComponentData {
+        is_instance: true,
+        nested: false,
+        missing: false,
+        title: tr("Instances"),
+        main_name,
+        main_id: Some(*component),
+        components: components.clone(),
+        description: String::new(),
+        exposed: false,
+        nested_in_main: false,
+        props: shared_props_of_instances(doc, ids, &components),
+        editable_description: false,
+        defs: Vec::new(),
+        variants: Vec::new(),
+        component_candidates: components,
+        slot_layer: None,
+        instance_id: Some(first),
+        multi: true,
+        exposed_instances: Vec::new(),
+        set_id: None,
+        owner_is_set: false,
+        first_variant_id: None,
+        default_variant_id: None,
+        variant_defaults: Default::default(),
+        own_variant_props: Vec::new(),
+        own_variant_name: String::new(),
+        variant_conflicts: Vec::new(),
+        can_add_variant: false,
+    })
+}
+
+/// 多选实例共有的属性：按 `(name, kind)` 取交集，值不同标 `mixed`（Figma 的 Mixed）。
+///
+/// variant 的候选值也取交集（有的变体集少了某个值就不列）；slot 不参与 —— 每个实例各自
+/// 填自己的槽，多选没有共同值可写。
+fn shared_props_of_instances(doc: &Document, ids: &[NodeId], components: &[(NodeId, String)]) -> Vec<ComponentProp> {
+    let mut shared: Option<Vec<ComponentProp>> = None;
+    for id in ids {
+        let props = read_props_of_instance(doc, *id, components);
+        match &mut shared {
+            None => shared = Some(props),
+            Some(acc) => acc.retain_mut(|a| {
+                let Some(b) = props.iter().find(|p| p.name == a.name && p.kind == a.kind) else { return false };
+                a.options.retain(|(label, _)| b.options.iter().any(|(l, _)| l == label));
+                if a.value != b.value {
+                    a.mixed = true;
+                }
+                true
+            }),
+        }
+    }
+    let mut out = shared.unwrap_or_default();
+    out.retain(|p| p.kind != "slot");
+    // Mixed 的文本不预填（否则会把第一个实例的文字当成共同值，提交时覆盖别的实例）。
+    for p in &mut out {
+        if p.mixed && p.kind == "text" {
+            p.value.clear();
+        }
+    }
+    out
 }
 
 /// 把变体名字里的 `Property=Old` 换成 `Property=New`（其它段原样保留）。
