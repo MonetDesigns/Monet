@@ -616,8 +616,10 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
             Some("is a container".to_string())
         } else if leaf_layer {
             Some("is faded by its own opacity".to_string())
-        } else if !inner.is_none() {
-            Some("is clipped".to_string())
+        } else if inner.has_radii() {
+            // A plain rectangle clip is a scissor on the item's own quad; rounded corners are not,
+            // and a softly-rounded edge is worse than asking for the CPU.
+            Some("is clipped by a rounded frame".to_string())
         } else {
             None
         };

@@ -4062,7 +4062,22 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     });
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &draw, &[]);
+                    // A material inside a clipping container (an auto layout frame clips its
+                    // children) is cropped by a scissor on the same quad. The backdrop it reads is
+                    // still the whole frame — everything under the node is there — so the only
+                    // difference from a true clip is content the container hides being sampled.
+                    let scissor = plan.clip;
+                    if !scissor.is_none() {
+                        let [x, y, cw, ch] = scissor.0;
+                        let (x, y) = (x.max(0.0).round() as u32, y.max(0.0).round() as u32);
+                        let cw = (cw.round().max(0.0) as u32).min(w.saturating_sub(x));
+                        let ch = (ch.round().max(0.0) as u32).min(h.saturating_sub(y));
+                        if cw > 0 && ch > 0 {
+                            pass.set_scissor_rect(x, y, cw, ch);
+                        }
+                    }
                     pass.draw(0..6, 0..1);
+                    pass.set_scissor_rect(0, 0, w, h);
                     material_binds.push((res, uniform, draw));
                     bound_shapes = false;
                     bound_mesh = false;

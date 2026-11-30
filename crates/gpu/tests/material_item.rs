@@ -151,6 +151,51 @@ fn a_bound_node_becomes_one_material_item_at_its_place() {
     assert!(why.contains("material"), "unexpected refusal: {why}");
 }
 
+/// A material inside a **clipping** container — every auto layout frame clips its children — must
+/// still be drawn, cropped by that container. Refusing it took the whole page off the GPU, and the
+/// old channel no longer composites an item material, so the effect simply disappeared the moment
+/// the layer was dropped into a layout.
+#[test]
+fn a_material_inside_a_clipping_frame_is_cropped_not_refused() {
+    use figcraft_gpu::doc_scene;
+
+    let (mut doc, page) = backdrop();
+    let id = {
+        use figcraft_color::{Color, Paint};
+        use figcraft_doc::NodeKind;
+        let frame = doc.create(page, NodeKind::Frame, "Clip", 20.0, 10.0, 80.0, 60.0).expect("frame");
+        if let Ok(n) = doc.get_mut(frame) {
+            n.clip = true;
+            n.fills.clear();
+        }
+        // Sticks out of the frame on the right: x 40..140 against a frame that ends at x 100.
+        let id = doc.create(frame, NodeKind::Rectangle, "Material", 20.0, 10.0, 100.0, 40.0).expect("node");
+        if let Ok(n) = doc.get_mut(id) {
+            n.fills = vec![Paint::solid(Color::new(0.0, 0.0, 1.0, 1.0))];
+        }
+        id
+    };
+    let mut materials = doc_scene::Materials::new();
+    materials.add(id, "test/ramp.wgsl", RAMP);
+    let scene = doc_scene::build_with(&doc, page, &viewport(), &materials);
+    assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+    assert_eq!(scene.items.iter().filter(|item| matches!(item, Item::Material(_))).count(), 1, "the clipped material was dropped");
+
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("clipped material");
+    let w = viewport().width as usize;
+    let inside = at(frame.as_slice(), 95, 30, w);
+    let outside = at(frame.as_slice(), 110, 30, w);
+    eprintln!("inside {inside:?} outside {outside:?}");
+    // Inside the frame the ramp is drawn (red rises with `uv.x`, no blue from the node's fill).
+    assert!(inside[0] > 120 && inside[2] < 60, "the clipped material is not drawn inside the frame: {inside:?}");
+    // Past the frame's edge nothing of it survives: the red backdrop is untouched.
+    assert_eq!(outside, [255, 0, 0, 255], "the material painted past its clipping frame");
+}
+
 /// The first material written for the item contract, run as shipped: it sees the node's own fill
 /// through `sceneTex`, grains it, and touches nothing outside the node.
 #[test]

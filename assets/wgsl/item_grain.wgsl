@@ -23,8 +23,12 @@ fn hash21(p: vec2<f32>) -> f32 {
 fn fs(@location(0) uv: vec2<f32>, @location(1) px: vec2<f32>) -> @location(0) vec4<f32> {
     let back = textureSample(sceneTex, sceneSamp, px * host.params.zw);
 
-    // 颗粒以设备像素为网格：缩放时颗粒不变粗（旧通道按文档像素撒，放大后会变成大块）。
-    let grain = (hash21(floor(px)) - 0.5) * 0.10 * back.a;
+    // 颗粒挂在**节点自己的格子**上（uv 网格），不是设备像素上。
+    // 用 `floor(px)` 的话，每缩放一档、每个屏幕像素对应的内容都变了，噪声整体重掷 —— 拖动和
+    // 缩放时看起来就是「颗粒在爬」。挂在 uv 上以后，颗粒跟着节点走：缩放只改变它的密度，
+    // 不会重掷；放大到很高时它变成一层柔和的纹理，而不是满屏乱闪。
+    let cell = floor(uv * vec2<f32>(220.0, 220.0));
+    let grain = (hash21(cell) - 0.5) * 0.10 * back.a;
 
     // 暗角按节点自己的 uv 算，节点多大都不会变形。
     let d = length(uv - vec2<f32>(0.5, 0.5)) * 1.41421356;

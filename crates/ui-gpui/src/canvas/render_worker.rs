@@ -331,8 +331,18 @@ fn run(job: &Job, view: &View, retained: &mut Retained, coarse: bool, reuse: Opt
     // 逐层通道（`job.shade = Some`）**不挖空**：材质在 `draw_layer` 里按层求值，主图里那个节点
     // 该照常画（它的内容就是材质之上的那层），所以没有洞要补，也没有子树要重渲。
     if cfg!(feature = "gpu") && job.shade.is_none() {
+        // A material the scene draws as an item is **not** a hole: the GPU frame paints it in
+        // place, and this CPU raster is only ever a stand-in. Punching it out here left the node
+        // missing from every frame that took this path — which is exactly the frames a drag,
+        // resize or rotate produces (they carry bands or a skip list, so `run_gpu` bows out).
+        #[cfg(feature = "gpu")]
+        let served = served_materials(&job.doc, job.page);
         for id in job.doc.subtree(job.page) {
             if job.doc.node(id).is_some_and(|n| n.plugin_data.contains_key(crate::wgsl_material::BINDING_KEY)) {
+                #[cfg(feature = "gpu")]
+                if served.has(id) {
+                    continue;
+                }
                 skip.push(id);
             }
         }
@@ -1516,6 +1526,20 @@ impl Renders {
         apply_wgsl_materials(&mut self.mats.lock().unwrap_or_else(|e| e.into_inner()), &job.doc, job.page, &mut done);
         Some(done)
     }
+
+    /// Synchronously draw this job's **whole** view: GPU when it can, the CPU patch path otherwise.
+    ///
+    /// Used where a frame must be correct *and* on time — a drag: the async whole-page render lands
+    /// one or two frames late, so the content trails the selection box and looks displaced, and a
+    /// rectangular patch would cut a material at its border. A whole viewport on the GPU is ~10 ms,
+    /// which is one pointer event's budget.
+    pub fn render_whole(&mut self, job: &Job) -> Option<Done> {
+        #[cfg(feature = "gpu")]
+        if let Some(d) = run_gpu(job, &job.view) {
+            return Some(d);
+        }
+        self.render_patch(job)
+    }
 }
 
 /// 一次局部同步渲染的作业：整页文档 + 局部 view，不抓替身、不打粗预览。
@@ -1638,6 +1662,14 @@ fn build_overview(job: &Job, retained: &mut Retained, mats: &mut Materials) -> O
         zoom_preview: false,
         at: std::time::Instant::now(),
     };
+    // 材质页：兜底图也走 GPU，材质才在「糊的那一版」里。平移时新露出来的条带先显示的就是
+    // 这张图；它要是用 CPU 画，条带里的效果会比整页贴图上少一层 —— 看起来就是「一平移，
+    // 效果先没了，等清晰图到了才回来」。
+    if !served_materials(&sub.doc, sub.page).is_empty() && !page_has_unserved_material(&sub) {
+        if let Some(d) = run_gpu(&sub, &sub.view) {
+            return Some(Overview { image: d.image, view: d.view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) });
+        }
+    }
     let mut done = run(&sub, &sub.view, retained, false, None)?;
     apply_wgsl_materials(mats, &sub.doc, sub.page, &mut done);
     Some(Overview { image: done.image, view: done.view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) })
@@ -1974,6 +2006,21 @@ fn page_has_unserved_material(job: &Job) -> bool {
     material_ids(&job.doc, job.page).len() > served
 }
 
+/// 这一页的材质**全部**由场景就地绘制（至少一份）。
+///
+/// 这样的页面上「冻结底图 + 当帧补丁」那种局部重绘没有意义：材质 item 读的是它下面那一帧的
+/// 像素，补丁只覆盖一块，材质就会在补丁边界上被裁断；旧位置留在底图上、新位置在补丁里，
+/// 两块之间必然错开一截（旋转 + 拉伸时最明显，表现为整块内容被白边切开、跟着指针抽动）。
+/// 所以这一类页面干脆不走补丁：每一步都整帧重画（GPU 几毫秒），画面上永远只有一张图。
+#[cfg(feature = "gpu")]
+pub(super) fn page_is_material_only(doc: &Document, page: NodeId) -> bool {
+    let ids = material_ids(doc, page);
+    if ids.is_empty() {
+        return false;
+    }
+    ids.len() == served_materials(doc, page).len()
+}
+
 /// 用 GPU 画这一帧；这一帧 GPU 画不忠实（文字 / 描边 / 效果 / 混合 / 蒙版 / 图片填充…）、
 /// 偏好选了 CPU、或机器没有可用适配器时返回 `None`，调用方**整帧**回退到 tiny-skia。
 ///
@@ -1982,6 +2029,10 @@ fn page_has_unserved_material(job: &Job) -> bool {
 #[cfg(feature = "gpu")]
 fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     if job.outline || job.solo.is_some() || !job.skip.is_empty() || !job.bands.is_empty() || job.grab.is_some() || job.dots.is_some() || job.proof || job.shade.is_some() {
+        return None;
+    }
+    // 还有材质只能由旧整页通道合成的页面：这一帧整帧让给它，不做「GPU 画一半、材质补一半」。
+    if page_has_unserved_material(job) {
         return None;
     }
     let t0 = std::time::Instant::now();
@@ -2616,16 +2667,43 @@ mod material_apply_tests {
     fn a_bound_material_changes_the_refined_image() {
         let _gpu = crate::wgsl_runner::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut doc, page, r) = red_square();
-        let plain = pixels(&super::Renders::default().refine(&job_for(doc.clone(), page)).expect("a render"));
-        assert!(!plain.is_empty(), "the CPU render produced pixels");
+        let plain = super::Renders::default().refine(&job_for(doc.clone(), page)).expect("a render");
+        assert!(!pixels(&plain).is_empty(), "the render produced pixels");
 
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/wgsl/glass.wgsl");
         let binding = crate::wgsl_material::WgslMaterialBinding::new(path.to_string_lossy());
         doc.get_mut(r).expect("the rectangle").plugin_data.insert(crate::wgsl_material::BINDING_KEY.into(), binding.to_json());
-        let bound = pixels(&super::Renders::default().refine(&job_for(doc, page)).expect("a render"));
+        let bound = super::Renders::default().refine(&job_for(doc, page)).expect("a render");
 
-        assert_eq!(bound.len(), plain.len(), "same canvas size");
-        assert_ne!(bound, plain, "the bound .wgsl material must reach the refined image the canvas shows");
+        // A GPU frame is the exact view, the CPU one snaps outward by a pixel, so compare the
+        // centre through each image's own stride instead of requiring equal lengths.
+        let centre = |d: &Done| -> [u8; 4] {
+            let w = usize::from(d.image.size(0).width);
+            let buf = pixels(d);
+            let i = (70 * w + 70) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let (a, b) = (centre(&plain), centre(&bound));
+        assert!(
+            a.iter().zip(b.iter()).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0) > 60,
+            "the bound .wgsl material must reach the refined image the canvas shows: {b:?} vs plain {a:?}"
+        );
+    }
+
+    /// A page whose materials the scene draws itself must not be **patched**: a patch is one
+    /// opaque rectangle over a frozen page bitmap, and a material reads the frame under it, so
+    /// at the patch border the effect is cut and the old content stays beside the new — which is
+    /// what a rotated node being resized showed as a white-edged block jittering under the
+    /// pointer. These pages render whole instead; this is the flag that decides it.
+    #[test]
+    fn a_material_page_is_drawn_whole_not_patched() {
+        let (mut doc, page, r) = red_square();
+        assert!(!super::page_is_material_only(&doc, page), "a plain page still uses patches");
+
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/wgsl/item_grain.wgsl");
+        let binding = crate::wgsl_material::WgslMaterialBinding::new(path.to_string_lossy());
+        doc.get_mut(r).expect("the rectangle").plugin_data.insert(crate::wgsl_material::BINDING_KEY.into(), binding.to_json());
+        assert!(super::page_is_material_only(&doc, page), "a served material page renders whole");
     }
 
     /// The pane must refract what is **behind** it, not its own fill. Before the layer was kept

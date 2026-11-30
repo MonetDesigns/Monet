@@ -635,6 +635,37 @@ fn patch_for(
     let page = ds.page;
     let uid = ds.uid;
 
+    // 材质页不补丁：整帧重画（`request_render` 那侧会在这一步提交）。补丁是「冻结底图上的
+    // 一块不透明新场景」，而材质要读它下面那一帧的像素——补丁边界上必然断，旧位置又留在
+    // 底图上，旋转后拉伸时就成了整块内容被白边切开、跟着指针抽动。
+    #[cfg(feature = "gpu")]
+    if render_worker::page_is_material_only(&doc, page) {
+        // 但也不能交给异步整帧：那张图晚一到两帧才上台，拖进自动布局容器时内容会落后选框
+        // 一小截（看起来就是「有轻微位移」「内容物和选框对不上」）。这一帧**当帧同步**画完
+        // 整个视口——GPU 大约 10 ms，一次指针事件付得起，画面只有一张图、和选框同一时刻。
+        let zoom = ds.view.zoom.max(1e-6);
+        let (ox, oy) = ds.view.origin();
+        let mut scale = zoom * f64::from(ppp);
+        let mut w = (app.canvas.rect.width() * ppp).ceil().max(1.0) as u32;
+        let mut h = (app.canvas.rect.height() * ppp).ceil().max(1.0) as u32;
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels > MAX_CANVAS_PIXELS {
+            let k = (MAX_CANVAS_PIXELS as f64 / pixels as f64).sqrt();
+            scale *= k;
+            w = (f64::from(w) * k).ceil().max(1.0) as u32;
+            h = (f64::from(h) * k).ceil().max(1.0) as u32;
+        }
+        let view = View { origin: (ox, oy), scale, width: w, height: h };
+        let job = render_worker::patch_job(doc, page, view, &[], uid);
+        let renders = app.canvas.patch_renders.get_or_insert_with(Renders::default);
+        let done = renders.render_whole(&job)?;
+        let v = &done.view;
+        let sz = done.image.size(0);
+        let (iw, ih) = (u32::from(sz.width), u32::from(sz.height));
+        let page_rect = [v.origin.0, v.origin.1, v.origin.0 + f64::from(iw) / v.scale, v.origin.1 + f64::from(ih) / v.scale];
+        return Some((done.image, page_rect));
+    }
+
     let mut scale = zoom * f64::from(ppp);
     // 单边不得超过纹理上限：先按边长收尺度，再按面积收，避免把补丁硬截断成缺一块。
     let side = f64::from(MAX_TEXTURE_SIDE);
