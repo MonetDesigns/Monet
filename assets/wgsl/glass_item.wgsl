@@ -159,7 +159,11 @@ fn bend_at(d: f32, depth: f32, bevel: f32, refraction: f32) -> f32 {
     if (d >= max(depth, 1e-4) + bevel) {
         return 0.0;
     }
-    let t = clamp(((-d) - (-depth - bevel)) / max(bevel, 1e-5), 0.0, 1.0);
+    // 0..1 沿「进深」抬升：0 在 bevel 外沿、1 在 depth 内沿。分母必须是 **depth**（带宽度
+    // = (-bevel) - (-depth - bevel)），写成 bevel 会让 t 一进内部就是 1，整个内区都顶着
+    // MAX_BEND*depth 的位移采样到节点外面（Figma：`cx(-refractionDistance-bevelSize,
+    // -bevelSize, eh)`，分母为 refractionDistance）。
+    let t = clamp(((-d) + depth + bevel) / max(depth, 1e-5), 0.0, 1.0);
     let most = MAX_BEND * depth;
     let core = clamp(pow(t, PROFILE_EXP) * depth * refraction, -most, most);
     let rim = refraction * RIM_BEND * most;
