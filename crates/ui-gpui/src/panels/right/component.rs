@@ -266,20 +266,43 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
                 cx.new(|_| VariantPropGhost { name: d.name.clone() })
             })
             .child(crate::widgets::icon::paint(Icon::ComponentSet, rgba(t.text_secondary), 14.0));
+        // Figma 的属性行是**单行灰底胶囊**：`◇ Property 1 · 文本, base, Variant3`。
+        // 名字与值同一行、值前缀一个 `·`，没有第二行值摘要（Figma 右栏 240pt 宽时行高 28）。
+        let values_text = values.join(", ");
         let header = div()
             .w_full()
-            .h(px(32.0))
+            .h(px(28.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(pt(8.0))
-            .pl(pt(8.0))
-            .pr(pt(8.0))
+            .gap(pt(6.0))
+            .pl(pt(6.0))
+            .pr(pt(6.0))
             .rounded(pt(5.0))
+            .bg(rgba(t.field))
             .hover(|s| s.bg(rgba(t.hover)))
             .child(grip)
             .child(div().w(px(84.0)).flex_none().h_full().flex().items_center().child(name_edit))
-            .child(div().flex_1().min_w(px(0.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(pt(3.0))
+                    .child(div().flex_none().text_size(pt(10.0)).text_color(rgba(t.text_secondary)).child("·"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(pt(10.0))
+                            .text_color(rgba(t.text_secondary))
+                            .child(SharedString::from(values_text)),
+                    ),
+            )
             .child(edit)
             .child(delete);
         // 整块（标题行 + 值摘要）都是落点：拖到块的上下半区决定插在它前 / 后。
@@ -292,12 +315,11 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
             .w_full()
             .flex()
             .flex_col()
-            .py(px(1.0))
+            .pb(px(6.0))
             .when(drag_now.as_ref().is_some_and(|s| s.from == i), |d| d.opacity(0.45))
             .on_drag_move::<VariantPropDrag>(move |ev, window, _cx| {
-                // 块的 32 pt 标题行中心是分界：上半插到本行之前，下半插到之后
-                // （值摘要那 16 pt 也算「之后」，Figma 拖过整行即落到下一缝）。
-                let after = ev.event.position.y > ev.bounds.origin.y + px(16.0);
+                // Figma 单行胶囊以行中线为界：上半插到本行之前，下半插到之后。
+                let after = ev.event.position.y > ev.bounds.origin.y + px(14.0);
                 let insert = if after { i + 1 } else { i };
                 let mut st = move_state.borrow_mut();
                 if let Some(s) = st.as_mut()
@@ -322,19 +344,7 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
                 }
                 window.refresh();
             })
-            .child(header)
-            .child(
-                div()
-                    .w_full()
-                    .pl(px(22.0))
-                    .pr(px(8.0))
-                    .pb(px(2.0))
-                    .text_size(pt(10.0))
-                    .text_color(rgba(t.text_secondary))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(SharedString::from(values.join(", "))),
-            );
+            .child(header);
         // 插入线画在两块之间：落在第 i 块上沿，或最后一块的下沿（2 pt 强调色，与列表拖动一致）。
         if drop_slot == Some(i) {
             block = block.child(div().absolute().left(px(8.0)).right(px(8.0)).top(px(-1.0)).h(px(2.0)).bg(rgba(t.accent)));
@@ -635,9 +645,9 @@ fn current_variant_rows(f: &RightFields, c: &ComponentData) -> Vec<crate::widget
     let mut out: Vec<crate::widgets::FieldRow> = Vec::new();
     out.push(field_row_full(div().text_size(pt(11.0)).text_color(rgba(tokens().text_secondary)).child(tr("Current variant"))));
     for (name, values) in &c.variants {
+        // Figma：属性名一行小字在上，整行宽的下拉在下（不是「左标签 + 右下拉」）。
         let label = div()
-            .w(px(84.0))
-            .flex_none()
+            .w_full()
             .text_size(pt(11.0))
             .text_color(rgba(tokens().text_secondary))
             .child(SharedString::from(name.clone()));
@@ -647,7 +657,9 @@ fn current_variant_rows(f: &RightFields, c: &ComponentData) -> Vec<crate::widget
             .map(|v| (v.clone(), "component.editProperty", json!({ "id": owner.0, "name": name, "default": v })))
             .collect();
         let dd = pick_dropdown(f, current, 0.0, rows);
-        out.push(field_row_full(div().flex().flex_row().items_center().gap(pt(8.0)).child(label).child(dd)));
+        out.push(field_row_full(
+            div().w_full().flex().flex_col().gap(pt(4.0)).child(label).child(dd),
+        ));
     }
     out
 }
