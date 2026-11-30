@@ -687,7 +687,10 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // Fills: the SDF when the box is one of its primitives, the CPU's own outline tessellated
     // otherwise (vectors, booleans, lines, and boxes the SDF cannot express exactly). Text paints
     // glyph outlines instead of its box. A blurred layer already paints the fill, so it replaces it.
-    if sized && !blurred && !textured && !material_is_glass && !content_painted {
+    // 玻璃的填充不再是"跳过"：它是**染色层**，画在玻璃之上（用户 2026-11-30 定的语义）。
+    // 之前这里排除了 `material_is_glass`，于是填充被整块丢掉，玻璃只剩 backdrop 采样，
+    // 看上去就是一张没有颜色、没有锐边的奶白卡片。
+    if sized && !blurred && !textured && !content_painted {
         if let NodeKind::Text(_) = n.kind {
             emit_text(n, m, clip, node_opacity, scene);
         } else if let Some(shape) = shape {
