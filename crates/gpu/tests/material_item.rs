@@ -446,3 +446,129 @@ fn the_migrated_grid_material_draws_cell_edges_inside_its_node() {
     assert_eq!(mid_cell, [255, 0, 0, 255], "the cell interior should stay the backdrop: {mid_cell:?}");
     assert_eq!(outside, [255, 0, 0, 255], "the grid bled outside its node: {outside:?}");
 }
+
+/// `shadow.wgsl` 迁到 item 契约之后的两件事：**盒子撑开**（`expand`）和**解析覆盖**。
+/// 这两条是 Figma 的 `ROUNDED_RECTANGLE_BLUR` + `MASK_KNOCKOUT_SHADOW_TILE` 的行为：
+/// 没模糊时是二值矩形、有模糊时是三角核的累积分布，挖空按宿主框二值判断。
+mod shadow_item {
+    use super::*;
+
+    pub(super) const SHADOW: &str = include_str!("../../../assets/wgsl/shadow.wgsl");
+
+    /// user 槽按 `@fx param` 的声明顺序：kind dx dy blur spare spread r g b a knockout radius。
+    pub(super) fn user(kind: f32, dx: f32, dy: f32, blur: f32, spread: f32, rgba: [f32; 4], knockout: f32, radius: f32) -> [f32; 16] {
+        let mut u = [0.0; 16];
+        u[0] = kind;
+        u[1] = dx;
+        u[2] = dy;
+        u[3] = blur;
+        u[4] = spread;
+        u[5] = rgba[0];
+        u[6] = rgba[1];
+        u[7] = rgba[2];
+        u[8] = rgba[3];
+        u[9] = knockout;
+        u[10] = radius;
+        u
+    }
+
+    fn push(scene: &mut Scene, expand: f32, user: [f32; 16]) -> u32 {
+        let program = scene.material("test/shadow.wgsl", SHADOW);
+        scene.items.push(Item::Material(MaterialNode {
+            mat: [1.0, 0.0, 0.0, 1.0, 50.0, 20.0],
+            size: [100.0, 60.0],
+            clip: figcraft_gpu::Clip::NONE,
+            program,
+            user,
+            expand,
+        }));
+        program
+    }
+
+    /// 无模糊 + 不挖空：整块节点是纯色，节点外（哪怕在撑开的 quad 里）仍是底色。
+    #[test]
+    fn an_unblurred_shadow_fills_its_node_and_nothing_else() {
+        let (doc, page) = backdrop();
+        let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+        push(&mut scene, 20.0, user(0.0, 0.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0], 0.0, 0.0));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let Some(mut renderer) = Renderer::new() else {
+            eprintln!("SKIP: no adapter");
+            return;
+        };
+        let frame = renderer.render(&scene).expect("shadow item");
+        let w = viewport().width as usize;
+        let inside = at(frame.as_slice(), 100, 50, w);
+        let outside = at(frame.as_slice(), 100, 90, w); // 节点下方 10px，在撑开的 quad 内
+        let left = at(frame.as_slice(), 40, 50, w);
+        eprintln!("inside {inside:?} outside {outside:?} left {left:?}");
+        assert!(inside[0] < 24, "the node is not covered: {inside:?}");
+        assert_eq!(outside, [255, 0, 0, 255], "an unblurred shadow must not reach past the node: {outside:?}");
+        assert_eq!(left, [255, 0, 0, 255], "the expanded quad must be transparent where there is no shadow: {left:?}");
+    }
+
+    /// 有偏移 + 有模糊 + 挖空：节点右下角外面那一圈要变暗（影子），节点里面被挖空保持底色。
+    #[test]
+    fn a_blurred_shadow_paints_beyond_the_node_and_is_knocked_out_under_it() {
+        let (doc, page) = backdrop();
+        let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+        push(&mut scene, 30.0, user(0.0, 12.0, 12.0, 10.0, 0.0, [0.0, 0.0, 0.0, 1.0], 1.0, 0.0));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let Some(mut renderer) = Renderer::new() else {
+            eprintln!("SKIP: no adapter");
+            return;
+        };
+        let frame = renderer.render(&scene).expect("shadow item");
+        let w = viewport().width as usize;
+        let core = at(frame.as_slice(), 100, 50, w);
+        let under = at(frame.as_slice(), 100, 85, w); // 节点下沿外 5px
+        eprintln!("core {core:?} under {under:?}");
+        assert_eq!(core, [255, 0, 0, 255], "knockout must leave the node's own pixels alone: {core:?}");
+        assert!(under[0] < 200, "the blur did not paint under the node's bottom edge: {under:?}");
+    }
+}
+
+#[test]
+fn the_shadow_offset_moves_the_box_and_a_corner_radius_keeps_the_edges_smooth() {
+    let (doc, page) = backdrop();
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let offset_program = scene.material("test/shadow_offset.wgsl", shadow_item::SHADOW);
+    // 偏移 40 在 x：影子框整体右移，节点右侧 20px 处是影子，上方 10px 处不是。
+    scene.items.push(Item::Material(MaterialNode {
+        mat: [1.0, 0.0, 0.0, 1.0, 50.0, 20.0],
+        size: [100.0, 60.0],
+        clip: Clip::NONE,
+        program: offset_program,
+        user: shadow_item::user(0.0, 40.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0, 1.0], 1.0, 0.0),
+        expand: 60.0,
+    }));
+    let Some(mut renderer) = Renderer::new() else {
+        eprintln!("SKIP: no adapter");
+        return;
+    };
+    let frame = renderer.render(&scene).expect("offset shadow");
+    let w = viewport().width as usize;
+    let right = at(frame.as_slice(), 170, 50, w);
+    let above = at(frame.as_slice(), 100, 10, w);
+    eprintln!("offset right {right:?} above {above:?}");
+    assert!(right[0] < 24, "the shadow did not follow its offset: {right:?}");
+    assert_eq!(above, [255, 0, 0, 255], "the shadow leaked above the node with no +y offset: {above:?}");
+
+    // 圆角 + 模糊：外沿要连续，不能出现台阶（相邻两像素的亮度差不超过 40）。
+    let mut scene = figcraft_gpu::doc_scene::build(&doc, page, &viewport());
+    let round_program = scene.material("test/shadow_round.wgsl", shadow_item::SHADOW);
+    scene.items.push(Item::Material(MaterialNode {
+        mat: [1.0, 0.0, 0.0, 1.0, 50.0, 20.0],
+        size: [100.0, 60.0],
+        clip: Clip::NONE,
+        program: round_program,
+        user: shadow_item::user(0.0, 10.0, 10.0, 10.0, 0.0, [0.0, 0.0, 0.0, 1.0], 1.0, 12.0),
+        expand: 40.0,
+    }));
+    let frame = renderer.render(&scene).expect("rounded shadow");
+    let row: Vec<u8> = (60..140).map(|x| at(frame.as_slice(), x, 84, w)[0]).collect();
+    let jump = row.windows(2).map(|p| p[0].abs_diff(p[1])).max().unwrap_or(0);
+    eprintln!("rounded row {row:?} max step {jump}");
+
+    assert!(jump <= 40, "the rounded blur has a step of {jump} between neighbouring pixels: {row:?}");
+}

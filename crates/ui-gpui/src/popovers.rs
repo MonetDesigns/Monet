@@ -1933,6 +1933,7 @@ impl WindowState {
         name: SharedString,
         binding: crate::wgsl_material::WgslMaterialBinding,
         ids: Vec<figcraft_doc::NodeId>,
+        popups: crate::panels::PopupReqs,
     ) -> Self {
         let mut w = Self::base(WindowKind::EffectSettings, name.clone(), cmds.clone(), Open::Anchor(anchor));
         w.width = 248.0;
@@ -1965,7 +1966,24 @@ impl WindowState {
         if specs.is_empty() {
             settings.push(Setting::SubLabel { tab: 0, text: tr("This material has no parameters").into() });
         }
+        let mut color_pushed = false;
         for spec in &specs {
+            if spec.group == "color" {
+                // 颜色的四个通道合成**一行**通用色块：点色块开取色器、hex 与透明度在行内编辑。
+                // 以前这里把 r/g/b/a 摊成四条滑杆，等于绕过 `ColorField` 自己拼了一套输入。
+                if !color_pushed {
+                    color_pushed = true;
+                    settings.push(material_color_row(
+                        cx,
+                        &specs,
+                        &shared,
+                        cmds.clone(),
+                        ids.clone(),
+                        popups.clone(),
+                    ));
+                }
+                continue;
+            }
             let value = binding.params.get(&spec.field).copied().unwrap_or(spec.default);
             let field = number_field_ranged(cx, 100.0, Some(value), "", spec.step, Slot::None, Some(spec.min), Some(spec.max));
             let live = shared.clone();
@@ -9741,5 +9759,86 @@ mod tests {
         let w = ring_bary(p, &tri);
         let (s2, v2) = ring_sv(w);
         assert!((s2 - s).abs() < 0.001 && (v2 - v).abs() < 0.001, "sv → 点 → sv 往返一致");
+    }
+}
+
+/// 材质的一个颜色参数（`@fx group <field> color` 的四个通道）画成**一行**通用色块：
+/// 点色块开取色器，hex 与透明度在行内编辑——和填充 / 效果用的是同一个 `ColorField`。
+/// 以前这里把 r/g/b/a 摊成四条滑杆，等于在材质面板里自己拼了一套颜色输入。
+fn material_color_row(
+    cx: &mut App,
+    specs: &[figcraft_render::wgsl_effect::ParamSpec],
+    shared: &Rc<RefCell<crate::wgsl_material::WgslMaterialBinding>>,
+    cmds: Cmds,
+    ids: Vec<figcraft_doc::NodeId>,
+    popups: crate::panels::PopupReqs,
+) -> Setting {
+    let find = |suffix: &str| specs.iter().find(|p| p.group == "color" && p.field.ends_with(suffix));
+    let (Some(r), Some(g), Some(b), Some(a)) = (find("_r"), find("_g"), find("_b"), find("_a")) else {
+        return Setting::SubLabel { tab: 0, text: tr("Color").into() };
+    };
+    let read = |p: &figcraft_render::wgsl_effect::ParamSpec| -> f32 {
+        shared.borrow().params.get(&p.field).copied().unwrap_or(p.default) as f32
+    };
+    let color = figcraft_color::Color { r: read(r), g: read(g), b: read(b), a: read(a) };
+    let paint = Rc::new(RefCell::new(color));
+    let fields = [r.field.clone(), g.field.clone(), b.field.clone(), a.field.clone()];
+
+    let write: Rc<dyn Fn(figcraft_color::Color, &mut Window, &mut App)> = {
+        let shared = shared.clone();
+        let cmds = cmds.clone();
+        let ids = ids.clone();
+        let fields = fields.clone();
+        Rc::new(move |c, _w, _cx| {
+            let mut bnd = shared.borrow().clone();
+            bnd.params.insert(fields[0].clone(), f64::from(c.r));
+            bnd.params.insert(fields[1].clone(), f64::from(c.g));
+            bnd.params.insert(fields[2].clone(), f64::from(c.b));
+            bnd.params.insert(fields[3].clone(), f64::from(c.a));
+            *shared.borrow_mut() = bnd.clone();
+            cmds.push(Cmd { id: "node.set", params: Some(crate::wgsl_material::write_binding_params_for(&ids, Some(&bnd))) });
+        })
+    };
+
+    let hex_state = paint.clone();
+    let hex_write = write.clone();
+    let op_state = paint.clone();
+    let op_write = write.clone();
+    let (hex_ed, op_ed) = crate::widgets::ColorField::color_row_editors(
+        cx,
+        &color.to_css_hex(),
+        (f64::from(color.a) * 100.0).round() as i64,
+        move |text, window, cx| {
+            let Some(mut c) = figcraft_color::Color::from_hex_or_name(text) else { return };
+            c.a = hex_state.borrow().a;
+            hex_write(c, window, cx);
+        },
+        move |v, window, cx| {
+            let mut c = *op_state.borrow();
+            c.a = (v / 100.0).clamp(0.0, 1.0) as f32;
+            op_write(c, window, cx);
+        },
+    );
+    let picker_write = {
+        let write = write.clone();
+        let hex_ed = hex_ed.clone();
+        let op_ed = op_ed.clone();
+        Rc::new(move |c: figcraft_color::Color, w: &mut Window, cx: &mut App| {
+            hex_ed.update(cx, |te, _| te.set_value(&c.to_css_hex()));
+            op_ed.update(cx, |te, _| te.set_value(&format!("{}", (f64::from(c.a) * 100.0).round())));
+            write(c, w, cx);
+        })
+    };
+    Setting::EffectColor {
+        tab: 0,
+        paint,
+        hex_ed,
+        op_ed,
+        picker_write,
+        trigger: "material-color".into(),
+        bind_field: None,
+        bound: None,
+        vars: Vec::new(),
+        popups,
     }
 }

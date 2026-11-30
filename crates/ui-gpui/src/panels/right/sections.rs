@@ -2096,8 +2096,9 @@ fn wgsl_material_rows(f: &RightFields, d: &PanelData, col: f32, cx: &mut App) ->
         let binding = binding.clone();
         let cmds = cmds.clone();
         let ids = ids.clone();
+        let popups_for_settings = popups.clone();
         open_detached_with(popups.clone(), "wgsl-material-settings", Some(bounds.origin.y), cx, move |anchor, cx| {
-            crate::popovers::WindowState::wgsl_material(cmds.clone(), cx, anchor, SharedString::from(name.clone()), binding.clone(), ids.clone())
+            crate::popovers::WindowState::wgsl_material(cmds.clone(), cx, anchor, SharedString::from(name.clone()), binding.clone(), ids.clone(), popups_for_settings.clone())
         });
     });
     let minus = icon_cmd(Icon::Minus, "node.set", crate::wgsl_material::write_binding_params_for(&minus_ids, None), f, false);

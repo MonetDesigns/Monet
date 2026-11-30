@@ -29,6 +29,12 @@
 // @fx param u.dy float -500 500 1 0 "Offset Y"
 // @fx param u.blur float 0 200 1 8 "Blur"
 // @fx param u.spread float -200 200 1 0 "Spread"
+// 颜色四个通道共享 `color` 组：面板把这一组合成**一行**通用色块（点色块开取色器），
+// 不再摊成四条滑杆。uniform 那边仍是连续的 4 个 float，即一个 vec4。
+// @fx group u.color_r color
+// @fx group u.color_g color
+// @fx group u.color_b color
+// @fx group u.color_a color
 // @fx param u.color_r float 0 1 0.01 0 "Red"
 // @fx param u.color_g float 0 1 0.01 0 "Green"
 // @fx param u.color_b float 0 1 0.01 0 "Blue"
@@ -63,12 +69,14 @@ fn corner_integral(o: f32, p: f32, q: f32, half: f32, span: f32) -> f32 {
     return cdf(o + u) - cdf(o - u);
 }
 
+// Figma 的 `z(j, x, q, y) = n(j, x, q, y.x, y.y)`。
 fn corner_y(o: f32, p: f32, q: f32, h: vec2<f32>) -> f32 {
-    return corner_integral(p, o, q, h.y, h.x);
+    return corner_integral(o, p, q, h.x, h.y);
 }
 
+// Figma 的 `w(j, x, q, y) = n(x, j, q, y.y, y.x)`。
 fn corner_x(o: f32, p: f32, q: f32, h: vec2<f32>) -> f32 {
-    return corner_integral(o, p, q, h.x, h.y);
+    return corner_integral(p, o, q, h.y, h.x);
 }
 
 // 圆角矩形的覆盖率（Figma 的 `aa`）：沿主轴取 4 个采样点，每个点做角部积分。
@@ -76,8 +84,10 @@ fn rounded_coverage(p: vec2<f32>, half: vec2<f32>, corner: f32) -> f32 {
     var sum = 0.0;
     var weight = 0.0;
     if (abs(p.x) > abs(p.y)) {
-        let lo = clamp(p.y - corner, -1.0, 1.0);
-        let hi = clamp(p.y + corner, -1.0, 1.0);
+        // Figma：`clamp(-1, p.y-half.y, p.y+half.y)` —— 把积分的固定端点 -1/+1 夹进节点的
+        // **整个 y 区间**（不是角部区间），得到这一段里真正落在核支撑内的那部分。
+        let lo = clamp(-1.0, p.y - half.y, p.y + half.y);
+        let hi = clamp(1.0, p.y - half.y, p.y + half.y);
         if (lo == hi) {
             return 0.0;
         }
@@ -91,8 +101,8 @@ fn rounded_coverage(p: vec2<f32>, half: vec2<f32>, corner: f32) -> f32 {
         }
         return sum * ((cdf(hi) - cdf(lo)) / weight);
     }
-    let lo = clamp(p.x - corner, -1.0, 1.0);
-    let hi = clamp(p.x + corner, -1.0, 1.0);
+    let lo = clamp(-1.0, p.x - half.x, p.x + half.x);
+    let hi = clamp(1.0, p.x - half.x, p.x + half.x);
     if (lo == hi) {
         return 0.0;
     }
@@ -111,8 +121,11 @@ fn rounded_coverage(p: vec2<f32>, half: vec2<f32>, corner: f32) -> f32 {
 fn coverage(p: vec2<f32>, half: vec2<f32>, corner: f32, blur: f32) -> f32 {
     if (blur < 0.5) {
         // 没有模糊：二值矩形，圆角用距离场判，避免大圆角时方角外溢。
-        let d = length(max(abs(p) - half + vec2(corner), vec2(0.0))) - corner;
-        return 1.0 - step(0.0, d);
+        let q = abs(p) - half + vec2(corner);
+        // 圆角矩形的有符号距离：内部要得到**负值**。只写 `length(max(q,0)) - corner` 在
+        // corner == 0 时内部恒等于 0，`step` 会把整块内部判成外部（这就是之前“整块不画”的原因）。
+        let d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+        return select(0.0, 1.0, d < 0.0);
     }
     let v = p / blur;
     let h = half / blur;
@@ -120,18 +133,25 @@ fn coverage(p: vec2<f32>, half: vec2<f32>, corner: f32, blur: f32) -> f32 {
     if (all(abs(v) < h - vec2(c + 1.0))) {
         return 1.0;
     }
+    // Figma 的 `l()`：直接乘两条边的累积分布。
+    if (corner < 0.5) {
+        // `aa()` 不能用于 corner == 0 —— 它的采样区间是 `[p.y-corner, p.y+corner]`，corner 为 0
+        // 时宽度为 0，整条覆盖塌成 0。
+        return (cdf(v.x + h.x) - cdf(v.x - h.x)) * (cdf(v.y + h.y) - cdf(v.y - h.y));
+    }
     return rounded_coverage(v, h, c);
 }
 
 // Figma 的 `e`：±1/255 抖动后夹回 [0,1]。
 fn dithered(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
-    let n = fract(sin(dot(vec2(12.9898, 78.233), px)) * 43758.5453);
+    let k = px - floor(px / 64.0) * 64.0; // 先把坐标卷回 0..64，避免 sin 在大参数上掉精度
+    let n = fract(sin(dot(vec2(12.9898, 78.233), k)) * 43758.5453);
     let g = (n - 0.5) * (2.0 * DITHER);
     return min(abs(c + vec3(g)), vec3(1.0));
 }
 
 @fragment
-fn fs(uv: vec2<f32>, px: vec2<f32>) -> @location(0) vec4<f32> {
+fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
     let nu = normalize(host.c1.xy - host.c0.xy);
     let nv = normalize(host.c3.xy - host.c0.xy);
     let d = px - host.c0.xy;
@@ -153,7 +173,8 @@ fn fs(uv: vec2<f32>, px: vec2<f32>) -> @location(0) vec4<f32> {
     // q：0 = 节点中心。
     let q = p - half;
     // 宿主框的覆盖率（不含 offset/spread）：解析算得出来，所以挖空不用 mask 纹理。
-    let inside = 1.0 - step(0.5, coverage(q, half, corner, blur));
+    // `inside` = 这个片元在本节点自己的形状里（`mask.a == 1`），挖空就挖这一块。
+    let inside = step(0.5, coverage(q, half, corner, blur));
 
     var a = 0.0;
     if (kind < 0.5) {
@@ -170,5 +191,7 @@ fn fs(uv: vec2<f32>, px: vec2<f32>) -> @location(0) vec4<f32> {
         a = shadow * inside;
     }
 
-    return vec4(dithered(rgb * (alpha * a), px), alpha * a);
+    // 抖动要加在**预乘之后**：加在直通色上，透明处会留下 1/255 的彩点。
+    let a_out = alpha * a;
+    return vec4(dithered(rgb, px) * a_out, a_out);
 }

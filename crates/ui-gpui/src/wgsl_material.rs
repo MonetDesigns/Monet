@@ -450,4 +450,20 @@ struct U { gain : f32, frost : f32, };
         let reg = fx::shared().lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(reg.param_value(&id, "U.gain"), Some(50.0), "global registry keeps its default");
     }
+
+    /// 颜色的四个通道共享 `color` 组：面板据此把它们合成**一行**通用色块，
+    /// 而不是四条 R/G/B/A 滑杆（那是绕过 `ColorField` 自己拼一套输入）。
+    #[test]
+    fn the_shadow_colour_channels_share_one_colour_group() {
+        let path = material_dir().join("shadow.wgsl").to_string_lossy().into_owned();
+        let specs = params_for(&path);
+        let color: Vec<_> = specs.iter().filter(|p| p.group == "color").collect();
+        assert_eq!(
+            color.len(),
+            4,
+            "rgb+a are one group: {:?}",
+            specs.iter().map(|p| (&p.field, &p.group)).collect::<Vec<_>>()
+        );
+        assert!(color.iter().all(|p| p.field.starts_with("u.color_")), "{:?}", color.iter().map(|p| &p.field).collect::<Vec<_>>());
+    }
 }
