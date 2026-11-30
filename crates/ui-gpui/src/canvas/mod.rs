@@ -638,8 +638,28 @@ fn patch_for(
     // 材质页不补丁：整帧重画（`request_render` 那侧会在这一步提交）。补丁是「冻结底图上的
     // 一块不透明新场景」，而材质要读它下面那一帧的像素——补丁边界上必然断，旧位置又留在
     // 底图上，旋转后拉伸时就成了整块内容被白边切开、跟着指针抽动。
+    //
+    // 拖进 / 拖出自动布局时同理，只是断的不是材质而是**别人的位置**：容器里的兄弟换位、
+    // 容器自己 hug 变宽又缩回，都发生在被拖层的包围盒之外。补丁只盖住被拖层的老/新范围，
+    // 兄弟挪走的那一块仍是底图上的旧像素——看起来就是「拖的过程中局部像素错位」。这一次
+    // 不去猜"到底动了哪几块"，整帧一起画。
     #[cfg(feature = "gpu")]
-    if render_worker::page_is_material_only(&doc, page) {
+    let rearranging = {
+        let overlay = &app.session.tool.overlay;
+        let layout_parent = |id: &NodeId| {
+            ds.doc
+                .node(*id)
+                .and_then(|n| n.parent)
+                .and_then(|p| ds.doc.node(p))
+                .is_some_and(|p| p.layout.is_some())
+        };
+        overlay.drop_target.is_some()
+            || overlay.insert_line.is_some()
+            || overlay.drop_cell.is_some()
+            || moving.iter().any(layout_parent)
+    };
+    #[cfg(feature = "gpu")]
+    if rearranging || render_worker::page_is_material_only(&doc, page) {
         // 但也不能交给异步整帧：那张图晚一到两帧才上台，拖进自动布局容器时内容会落后选框
         // 一小截（看起来就是「有轻微位移」「内容物和选框对不上」）。这一帧**当帧同步**画完
         // 整个视口——GPU 大约 10 ms，一次指针事件付得起，画面只有一张图、和选框同一时刻。

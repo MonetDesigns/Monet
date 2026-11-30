@@ -2041,6 +2041,10 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     let viewport = figcraft_gpu::Viewport::from_view(view);
     let materials = served_materials(&job.doc, job.page);
     let scene = figcraft_gpu::doc_scene::build_with(&job.doc, job.page, &viewport, &materials);
+    // 拒绝了就要说为什么：这一帧会整帧让回 CPU，日志里只看到「栅格」的时候，原因在这里。
+    if !scene.is_supported() && render_log() {
+        eprintln!("[render] {}x{} gpu declined unsupported={:?}", view.width, view.height, scene.unsupported_features());
+    }
     // 回读的正是**预乘** RGBA（和 tiny-skia 的 Pixmap 同一种排布）。
     let mut data = figcraft_gpu::render::render_if_gpu(&scene)?;
     if data.len() != (view.width as usize) * (view.height as usize) * 4 {
