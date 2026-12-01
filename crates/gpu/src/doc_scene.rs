@@ -567,9 +567,11 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // and the shadow is part of that frame. Only a node whose silhouette is exactly its SDF box
     // can cast one in GPU.
     let shape = if sized { sdf_shape(n, &m, w, h) } else { None };
-    // The item material is the node's own surface. `glass` is special in one way: it must read the
-    // frame *before* the node's fill, so it is pushed before the fills; every other material paints
-    // over the fill and is pushed after it. Build the item once here and choose where to push it.
+    // An external glass material is the node's own surface. Unlike the built-in `Glass` effect
+    // (which is a tint/backdrop pair with its fill drawn over it), a bound `glass_item.wgsl`
+    // must see the node's fill in `sceneTex`: otherwise a pane with an opaque fill samples only
+    // the transparent page under it and disappears. Keep the built-in `glass()` pass off for the
+    // external material, but paint the material **after** the fill.
     let bound = materials.get(id);
     let material_is_glass = bound.map(|(_, source, _)| source.contains("@fx id glass")).unwrap_or(false);
     // A layer blur is the Isolated channel: the material reads the node's own rendered content
@@ -677,14 +679,8 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     };
     let textured = texture_node.is_some();
 
-    // Glass reads the frame below the pane, not the pane's own fill. Pushing it here (before the
-    // fill, exactly where the old `Item::Glass` sat) keeps the backdrop free of the node's fill;
-    // the fill then tints the glass by drawing over it, as it always did.
-    if material_is_glass {
-        if let Some(node) = material_node.take() {
-            scene.push_material(node);
-        }
-    }
+    // The built-in `Glass` effect reads the frame below the pane, not the pane's own fill. An
+    // external glass material is handled below, after the fill, so it can see the fill it shades.
 
     // Fills: the SDF when the box is one of its primitives, the CPU's own outline tessellated
     // otherwise (vectors, booleans, lines, and boxes the SDF cannot express exactly). Text paints
@@ -719,11 +715,10 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
         scene.unsupported("effect", format!("`{}` carries a texture effect this build cannot draw", n.name));
     }
 
-    // Every other material paints over the node's fill and under the inner shadow, the children and
-    // the stroke. It reads the frame as it stands, so the node's own pixels are already under it —
-    // the material replaces them by painting on top, and nothing below or behind the node was ever
-    // removed. Glass took the other branch above, before the fill.
-    if !material_is_glass && !content_painted {
+    // Every material paints over the node's fill and under the inner shadow, the children and
+    // the stroke. For an external glass this is what keeps the pane's own colour in its backdrop;
+    // the built-in glass branch above is the one that must read the frame before the fill.
+    if !content_painted {
         if let Some(node) = material_node {
             scene.push_material(node);
         }
