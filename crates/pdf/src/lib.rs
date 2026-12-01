@@ -39,7 +39,8 @@ mod raster;
 mod text;
 
 use figcraft_doc::{Document, NodeId, PrintSettings};
-use figcraft_geom::{Affine, Rect};
+use figcraft_geom::{Affine, Rect, Shape};
+use krilla::paint::{Fill, FillRule};
 
 /// Export settings.
 #[derive(Clone, Debug)]
@@ -54,11 +55,13 @@ pub struct PdfOptions {
     pub print: PrintSettings,
     /// A one-page export's page area (page coordinates) instead of its layers' bounds.
     pub area: Option<Rect>,
+    /// The page background to paint under the layers (a page export with `Show in exports` on).
+    pub background: Option<figcraft_color::Color>,
 }
 
 impl Default for PdfOptions {
     fn default() -> Self {
-        Self { outline_text: false, raster_scale: 2.0, title: None, print: PrintSettings::default(), area: None }
+        Self { outline_text: false, raster_scale: 2.0, title: None, print: PrintSettings::default(), area: None, background: None }
     }
 }
 
@@ -206,6 +209,15 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions)
         };
         // Nothing is drawn past the bleed (the marks live there).
         let clipped = print.extends_page() && sheet.push_bleed_clip(&mut s);
+        if let Some(bg) = opts.background.filter(|c| c.a > 0.0) {
+            // Page exports carry the page colour: paint it on the trim before the layers, so
+            // translucent content composites over it exactly as on the canvas.
+            if let Some(path) = draw::to_path(&sheet.trim.to_path(0.0)) {
+                s.set_fill(Some(Fill { paint: ex.ink().color(bg).into(), opacity: draw::norm(bg.a), rule: FillRule::NonZero }));
+                s.draw_path(&path);
+                s.set_fill(None);
+            }
+        }
         for id in ids {
             let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
             ex.node(&mut s, *id, ex.page_origin * parent_xf, 0, false);

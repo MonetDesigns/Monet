@@ -4418,7 +4418,7 @@ impl WindowState {
         let aa_ratio = figcraft_color::contrast_ratio(aa_fg, aa_bg);
         let aa_pass = aa_min.is_some_and(|m| aa_ratio >= m);
         // graphics 无 AAA → 无线；否则反解亮/暗两侧边界，供 SV canvas 画连续白线。
-        let aa_boundary = aa_min.map(|m| figcraft_color::boundary_line(aa_bg, m, hue));
+        let aa_boundary = aa_min.map(|m| figcraft_color::boundary_line(aa_bg, m, hue, alpha));
         let aa_boundary_paint = aa_boundary.clone();
         let aa_bg_paint = aa_bg;
         let aa_min_paint = aa_min;
@@ -4645,13 +4645,15 @@ impl WindowState {
         let set = c.swatch_set.get();
         let (set_label, set_colors) = if set == 0 { (tr("On this page"), page_colors()) } else { (tr("Recent"), recent_colors()) };
         let set_trigger = c.swatch_anchor.clone();
-        let set_select = dropdown::Dropdown::new(set_label, PANEL_W - 32.0, None).center_label().on_click(move |rect, window, _| {
+        let set_select = dropdown::Dropdown::new(set_label, PANEL_W - 32.0, None).on_click(move |rect, window, _| {
             set_trigger.set(Some(rect));
             window.refresh();
         });
-        let mut grid = div().px(pt(12.0)).flex().flex_col().items_center().gap(pt(CHIT_PITCH - CHIT));
+        // 容器本身居中（240 − 2×16 = 208，正好是 9×16 + 8×8 的色块宽）；行内色块靠左排，
+        // 最后一行不满也停在左端，不跟着行居中。
+        let mut grid = div().w_full().px(pt(16.0)).flex().flex_col().items_start().gap(pt(CHIT_PITCH - CHIT));
         for row in set_colors.chunks(CHITS_PER_ROW) {
-            let mut r = div().w_full().flex().flex_row().items_center().justify_center().gap(pt(CHIT_PITCH - CHIT));
+            let mut r = div().w_full().flex().flex_row().items_center().justify_start().gap(pt(CHIT_PITCH - CHIT));
             for col in row {
                 let p = pick.clone();
                 let col = *col;
@@ -9109,7 +9111,7 @@ fn paint_ring(window: &mut Window, bounds: Bounds<Pixels>, hue: f32, bg: figcraf
         let by = f32::from(bounds.origin.y);
         let tri = ring_triangle(RING_R, RING_R);
         let sc = rgba(Color32::from_rgba_unmultiplied(255, 255, 255, 217));
-        let (lighter, darker) = figcraft_color::boundary_line(bg, min, hue);
+        let (lighter, darker) = figcraft_color::boundary_line(bg, min, hue, alpha);
         for line in [lighter, darker] {
             if line.len() < 2 {
                 continue;

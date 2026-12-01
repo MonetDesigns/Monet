@@ -140,6 +140,93 @@ impl Default for CanvasState {
     }
 }
 
+/// 画布背景层的棋盘格材质。
+///
+/// 只描述「页面坐标怎么映射到画布」；真正的格子是视图层在**最底下**按页面坐标画的，
+/// 不经过渲染器，也不进整页贴图。这样内容管线完全不用知道棋盘格的存在。
+#[derive(Clone, Copy)]
+pub struct Checker {
+    /// 页面原点 (0,0) 在画布局部坐标里的位置（已按设备像素对齐）。
+    pub origin: Pos2,
+    /// 当前缩放：一个页面单位对应多少逻辑像素。
+    pub zoom: f64,
+    pub ppp: f32,
+    /// 画不画棋盘格。页面底色半透明/关闭时为真；不透明页面只画页面色覆盖。
+    pub grid: bool,
+    /// 页面颜色覆盖：整块画布（页面背景是无限的，不是页面节点的矩形）。
+    pub page: Option<Color32>,
+    /// 页面之外的画布底色。
+    pub backdrop: Color32,
+}
+
+/// 在画布背景层画棋盘格：10 个页面单位一格，格子边界按设备像素对齐。
+///
+/// 这是视图层唯一画棋盘格的地方。格子跟文档一起缩放，缩放/平移时锚在页面原点上，
+/// 不会像屏幕空间纹理那样和像素网格脱开。
+pub fn paint_checker(window: &mut gpui::Window, bounds: gpui::Bounds<gpui::Pixels>, checker: &Checker) {
+    const CELL_PAGE: f64 = 10.0;
+    const LIGHT: u32 = 0xFFFF_FFFF;
+    const DARK: u32 = 0xF2F2_F2FF;
+    const LOD: u32 = 0xF7F7_F7FF;
+    const MAX_CELLS: f64 = 40_000.0;
+
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let backdrop = if checker.grid { gpui::rgba(LIGHT) } else { painter::to_rgba(checker.backdrop) };
+    window.paint_quad(gpui::fill(bounds, backdrop));
+
+    let zoom = checker.zoom.max(1e-9);
+    let cell = CELL_PAGE * zoom;
+    if checker.grid && cell.is_finite() && cell > 0.0 {
+        // 格子小于 2 逻辑像素时已经看不出棋盘：铺一层平均色，既保留「这里是透明」的提示，
+        // 又不用为了几万个亚像素格子往场景里塞 quad。
+        let cols = (f64::from(w) / cell).ceil().max(0.0);
+        let rows = (f64::from(h) / cell).ceil().max(0.0);
+        if cell < 2.0 || cols * rows > MAX_CELLS {
+            window.paint_quad(gpui::fill(bounds, gpui::rgba(LOD)));
+        } else {
+            let ppp = checker.ppp.max(1e-6);
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            let origin_x = f32::from(checker.origin.x);
+            let origin_y = f32::from(checker.origin.y);
+            let kx0 = ((0.0 - origin_x) / cell as f32).floor() as i64;
+            let ky0 = ((0.0 - origin_y) / cell as f32).floor() as i64;
+            let kx1 = ((w - origin_x) / cell as f32).ceil() as i64;
+            let ky1 = ((h - origin_y) / cell as f32).ceil() as i64;
+
+            for ky in ky0..=ky1 {
+                let sy0 = snap(origin_y + ky as f32 * cell as f32).clamp(0.0, h);
+                let sy1 = snap(origin_y + (ky + 1) as f32 * cell as f32).clamp(0.0, h);
+                if sy1 <= sy0 {
+                    continue;
+                }
+                for kx in kx0..=kx1 {
+                    if (kx + ky) & 1 == 0 {
+                        continue;
+                    }
+                    let sx0 = snap(origin_x + kx as f32 * cell as f32).clamp(0.0, w);
+                    let sx1 = snap(origin_x + (kx + 1) as f32 * cell as f32).clamp(0.0, w);
+                    if sx1 <= sx0 {
+                        continue;
+                    }
+                    let quad = gpui::Bounds {
+                        origin: gpui::point(gpui::px(x0 + sx0), gpui::px(y0 + sy0)),
+                        size: gpui::size(gpui::px(sx1 - sx0), gpui::px(sy1 - sy0)),
+                    };
+                    window.paint_quad(gpui::fill(quad, gpui::rgba(DARK)));
+                }
+            }
+        }
+    }
+
+    // 页面颜色覆盖在棋盘格之上；页面背景是整块画布，不是页面节点的矩形。
+    if let Some(color) = checker.page {
+        window.paint_quad(gpui::fill(bounds, painter::to_rgba(color)));
+    }
+}
+
 /// 一次画布渲染的产物：贴图（图像 + 屏幕矩形，画布局部坐标）+ 记录下来的绘制指令。
 pub struct CanvasOutput {
     pub image: Option<(Arc<RenderImage>, Rect)>,
@@ -150,9 +237,10 @@ pub struct CanvasOutput {
     /// 由渲染器抓替身时按当前文档现算，画布不再手工套裁剪框。
     pub live: Option<(Arc<RenderImage>, Rect, Option<Rect>)>,
     pub painter: Painter,
-    /// 页面底色。由视图层当作容器背景铺在**贴图下面**——不能进 `painter.ops`，
-    /// 否则它会被画在贴图之上、把整页内容盖住。
+    /// 画布兜底色（页面之外）：铺在棋盘格之下。
     pub bg: Color32,
+    /// 最底层背景材质：透明页画棋盘格 + 页面色，不透明页只画页面色。
+    pub checker: Option<Checker>,
     /// 还有渲染没上台：视图层据此续帧，直到一切都画出来。
     pub in_flight: bool,
     /// 本帧换下来的图（替身、整页贴图）：视图层逐个 `cx.drop_image`，否则永远留在 atlas 里。
@@ -214,17 +302,26 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
         tiles::view_units::for_view_into(view, scale, input, &mut app.canvas.units);
     }
 
-    // 页面底色（贴图滞后/局部时也铺在底下）。
-    let bg = app
-        .session
-        .ds()
-        .ok()
-        .and_then(|ds| match ds.doc.node(ds.page).map(|n| &n.kind) {
-            Some(NodeKind::Page { background, .. }) => Some(doc_c32(*background)),
+    // 页面底色：下面是棋盘格材质，上面覆盖页面颜色，内容贴图只负责对象本身（透明底）。
+    // 三层都在视图层按页面坐标合成，内容管线不再把页面色烘进贴图。
+    let page_info = app.session.ds().ok().and_then(|ds| {
+        let n = ds.doc.node(ds.page)?;
+        match &n.kind {
+            NodeKind::Page { background, background_visible, .. } => {
+                let bg = doc_c32(*background);
+                Some((bg, *background_visible))
+            }
             _ => None,
-        })
-        .unwrap_or(t.canvas);
-    app.canvas.page = bg;
+        }
+    });
+    let (bg, needs_checker, page_bg) = match page_info {
+        Some((bg, true)) if bg.a() == 255 => (t.canvas, false, Some(bg)),
+        Some((bg, true)) => (t.canvas, true, (bg.a() > 0).then_some(bg)),
+        Some((_, false)) => (t.canvas, true, None),
+        None => (t.canvas, false, None),
+    };
+    app.canvas.page = page_bg.unwrap_or(t.canvas);
+    let checker: Option<Checker> = None;
 
     // 拖动中的图层：整页贴图冻住不动，画布当帧自己把整个视口重画一遍（见 `drag_frame`）。
     // 平移、拉伸、旋转一律每帧重算 —— 图层像素本来就在变，位图平移那套会跟效果脱节。
@@ -379,6 +476,24 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
         image = Some((tex.clone(), r.translate(-rect.min.to_vec2())));
     }
 
+    // 背景层棋盘格：只拿「页面原点在画布哪里」和当前缩放。格子由视图层按页面坐标画，
+    // 跟内容贴图同源同缩放，缩放/平移时不会和像素网格脱开。
+    let checker = if needs_checker || page_bg.is_some() {
+        let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
+        let p0 = app.to_screen(0.0, 0.0) - rect.min.to_vec2();
+        let snap = |v: f32| (v * ppp.max(1e-6)).round() / ppp.max(1e-6);
+        Some(Checker {
+            origin: pos2(snap(p0.x), snap(p0.y)),
+            zoom,
+            ppp,
+            grid: needs_checker,
+            page: page_bg,
+            backdrop: t.canvas,
+        })
+    } else {
+        None
+    };
+
     // 整页兜底图：铺在清晰贴图**下面**（`image` 之后画，会盖住它没覆盖的部分）。
     // ⛔ 必须和当前文件/页面一致：切换标签后旧的整页图还在台上，不过滤就会在新画布上
     // 闪一下上一个（最先打开的）文件的内容（用户 2026-11-17）。
@@ -417,7 +532,7 @@ pub fn show(app: &mut CanvasApp, worker: &mut Worker, ppp: f32, t: &Tokens, rena
     }
 
     let retired = std::mem::take(&mut app.canvas.retired);
-    CanvasOutput { image, overview, live, painter, bg, in_flight, retired }
+    CanvasOutput { image, overview, live, painter, bg, checker, in_flight, retired }
 }
 
 /// 台上贴图是否属于当前显示的文件/页面。图片显示与叠加层必须共用这一判定。

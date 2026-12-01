@@ -1768,6 +1768,14 @@ impl VdCompat {
     }
 }
 
+impl ExportSetting {
+    /// 页面导出项：Figma 的 Page 默认就有一条 1x PNG，且导出的是整张画布而不是页面自己的
+    /// 0×0 框，所以 `contents_only` 关掉。
+    pub fn page_default() -> Self {
+        Self { contents_only: false, ..Self::default() }
+    }
+}
+
 impl Default for ExportSetting {
     fn default() -> Self {
         Self {

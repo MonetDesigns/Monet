@@ -110,6 +110,14 @@ pub enum NodeKind {
     Page {
         #[serde(default = "page_bg")]
         background: Color,
+        /// 画布上是否画出页面底色（Page 节颜色行右侧的眼睛）。关掉后画布显示透明棋盘格；
+        /// 存进文档，和 Figma 的页面背景显隐一致。
+        #[serde(default = "yes", skip_serializing_if = "std::ops::Not::not")]
+        background_visible: bool,
+        /// 导出页面时是否带上页面底色（Page 节颜色行下方的 `Show in exports`）。关掉后
+        /// 页面导出是透明的，画布上的眼睛仍保留。缺省 true，旧文件读进来照常带底色。
+        #[serde(default = "yes", skip_serializing_if = "std::ops::Not::not")]
+        show_in_exports: bool,
         #[serde(default)]
         flows: Vec<crate::proto::Flow>,
         #[serde(default)]

@@ -27,7 +27,7 @@ use figcraft_i18n::tr;
 use std::sync::Arc;
 
 use figcraft_color::ColorProfile;
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_render::{Pixmap, Retained, View, Work};
 use gpui::RenderImage;
 
@@ -191,6 +191,65 @@ pub fn demultiply(data: &mut [u8]) {
             *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
         }
     }
+}
+
+/// 把透明像素的 RGB 用最近的可见邻居补上（alpha 不动）。
+///
+/// GPUI 的 `RenderImage` 是**直通** BGRA，纹理过滤会在 RGB 和 alpha 上分别插值。透明像素
+/// 若保持 `0,0,0,0`，放大时白底边缘会被插成一条灰/黑晕——20442% 下看起来就像 Frame 投下
+/// 一大片阴影。这里只补 RGB，不碰 alpha，既不改合成结果，也不让低分辨率兜底图在放大时
+/// 出现黑边。两轮足够覆盖 1.8× 兜底图的边缘；更远的地方 alpha 本来就是 0，不会被采到。
+pub fn bleed_alpha_bgra(data: &mut [u8], w: usize, h: usize, passes: usize) {
+    if w == 0 || h == 0 || passes == 0 {
+        return;
+    }
+    let mut src = data.to_vec();
+    for _ in 0..passes {
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if src[i + 3] != 0 {
+                    continue;
+                }
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let j = (ny * w + nx) * 4;
+                        if src[j + 3] == 0 {
+                            continue;
+                        }
+                        r += u32::from(src[j]);
+                        g += u32::from(src[j + 1]);
+                        b += u32::from(src[j + 2]);
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    data[i] = (r / n) as u8;
+                    data[i + 1] = (g / n) as u8;
+                    data[i + 2] = (b / n) as u8;
+                }
+            }
+        }
+        src.copy_from_slice(data);
+    }
+}
+
+/// 给一张已经转成直通 BGRA 的贴图补透明边缘，返回新图（原图不动）。
+fn bleed_image(image: Arc<RenderImage>, passes: usize) -> Arc<RenderImage> {
+    let Some(bytes) = image.as_bytes(0) else { return image };
+    let size = image.size(0);
+    let (w, h) = (usize::from(size.width), usize::from(size.height));
+    if w == 0 || h == 0 || bytes.len() < w * h * 4 {
+        return image;
+    }
+    let mut data = bytes.to_vec();
+    bleed_alpha_bgra(&mut data, w, h, passes);
+    wrap_bgra(u32::from(size.width), u32::from(size.height), data)
 }
 
 /// `profile` 下的文档渲染成屏幕图像（sRGB）。
@@ -367,6 +426,8 @@ fn run(job: &Job, view: &View, retained: &mut Retained, coarse: bool, reuse: Opt
         solo: job.solo,
         lod: true,
         magnified_image_pixels: true,
+        // 页面颜色由视图层覆盖（棋盘格 → 页面色 → 内容），内容贴图只画对象。
+        skip_page_background: true,
         dots: job.dots,
         bands: job.bands.clone(),
         shade: job.shade.clone(),
@@ -438,6 +499,8 @@ fn run(job: &Job, view: &View, retained: &mut Retained, coarse: bool, reuse: Opt
         premul_rgba_to_bgra(&mut data);
         wrap_bgra(w, h, data)
     };
+    // 粗预览会被放大显示在清晰图之下/之前；透明边缘不补 RGB，就会在 Frame 边上拖出一条灰晕。
+    let image = if coarse { bleed_image(image, 2) } else { image };
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if render_log() {
         eprintln!(
@@ -1671,12 +1734,16 @@ fn build_overview(job: &Job, retained: &mut Retained, mats: &mut Materials) -> O
     // 效果先没了，等清晰图到了才回来」。
     if !served_materials(&sub.doc, sub.page).is_empty() && !page_has_unserved_material(&sub) {
         if let Some(d) = run_gpu(&sub, &sub.view) {
-            return Some(Overview { image: d.image, view: d.view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) });
+            let view = d.view.clone();
+            let image = bleed_image(d.image, 2);
+            return Some(Overview { image, view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) });
         }
     }
     let mut done = run(&sub, &sub.view, retained, false, None)?;
     apply_wgsl_materials(mats, &sub.doc, sub.page, &mut done);
-    Some(Overview { image: done.image, view: done.view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) })
+    let view = done.view.clone();
+    let image = bleed_image(done.image, 2);
+    Some(Overview { image, view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) })
 }
 
 /// 没有 `gpu` feature 时同样给一张兜底图（只是不带外置材质）。
@@ -1703,7 +1770,8 @@ fn build_overview(job: &Job, retained: &mut Retained) -> Option<Overview> {
         at: std::time::Instant::now(),
     };
     let done = run(&sub, &sub.view, retained, false, None)?;
-    Some(Overview { image: done.image, view: done.view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) })
+    let image = bleed_image(done.image, 2);
+    Some(Overview { image, view: done.view, key: (Arc::as_ptr(&sub.doc) as usize, sub.page, figcraft_text::layout_generation()) })
 }
 
 /// 后台渲染工作线程（对应原文的桌面 `Worker`）。
@@ -2069,6 +2137,8 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     if job.outline || job.solo.is_some() || !job.skip.is_empty() || !job.bands.is_empty() || job.grab.is_some() || job.dots.is_some() || job.proof || job.shade.is_some() {
         return None;
     }
+    // GPU clears the page with the page colour, including its alpha. The checker lives in the
+    // view layer, so transparent and opaque pages can share this path exactly.
     // 还有材质只能由旧整页通道合成的页面：这一帧整帧让给它，不做「GPU 画一半、材质补一半」。
     if page_has_unserved_material(job) {
         return None;
@@ -2087,7 +2157,11 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     // R3a: the canvas has already enumerated the document-space units. Use the same 512 px grid;
     // a page with a frame-reading effect (glass/backdrop) is retried whole below, because tiling
     // cannot reproduce a reach wider than the bleed.
-    if job.units.len() > 1 {
+    //
+    // At extreme zoom one object spans many tiles; tile culling then clips its fill to the tile
+    // that owns its bounds and the rest of the viewport shows the backdrop. One whole view is
+    // cheap there (the view covers only a few document units) and keeps large fills intact.
+    if job.units.len() > 1 && view.scale <= 8.0 {
         let side = job.units.first().map(|unit| unit.side).unwrap_or(super::tiles::TILE_SIDE);
         request.tiles = figcraft_pipeline::TilePolicy::Tiled(figcraft_pipeline::TileConfig {
             side,
@@ -3021,6 +3095,31 @@ mod overlay_admission_tests {
         assert!(!shows(&c, &done, Some((7, page))), "same view: a coarse preview must not cover the refined image");
         c.want_view = Some(View { scale: 2.0, ..view });
         assert!(shows(&c, &done, Some((7, page))), "after a zoom the coarse preview may show");
+    }
+}
+
+#[cfg(test)]
+mod bleed_tests {
+    use super::bleed_alpha_bgra;
+
+    #[test]
+    fn transparent_pixels_take_a_visible_neighbour_colour_but_keep_alpha_zero() {
+        // BGRA：白、透明、黑红。透明那格必须借到邻居的颜色，alpha 仍为 0。
+        let mut px = [
+            255, 255, 255, 255, //
+            0, 0, 0, 0, //
+            0, 0, 255, 255,
+        ];
+        bleed_alpha_bgra(&mut px, 3, 1, 1);
+        assert_eq!(px[4 + 3], 0, "transparent alpha must stay 0");
+        assert!(px[4] > 0 && px[5] > 0 && px[6] > 0, "the transparent pixel must pick up a neighbour: {:?}", &px[4..8]);
+    }
+
+    #[test]
+    fn a_fully_transparent_row_is_left_alone() {
+        let mut px = [0u8; 4 * 4];
+        bleed_alpha_bgra(&mut px, 2, 2, 2);
+        assert!(px.iter().all(|&b| b == 0));
     }
 }
 

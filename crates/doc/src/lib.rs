@@ -465,13 +465,23 @@ impl Document {
     /// Add a page at the end.
     pub fn add_page(&mut self, name: &str) -> NodeId {
         let id = self.alloc_id();
-        let node = Node::new(
+        let mut node = Node::new(
             id,
-            NodeKind::Page { background: Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), guides: Vec::new(), opening: false },
+            NodeKind::Page {
+                background: Color::DEFAULT_PAGE,
+                background_visible: true,
+                show_in_exports: true,
+                flows: Vec::new(),
+                prototype: Default::default(),
+                guides: Vec::new(),
+                opening: false,
+            },
             name,
             0.0,
             0.0,
         );
+        // Figma 的页面默认带一条 1x PNG 导出设置；页面导出节因此一开始就像普通导出项。
+        node.exports = vec![ExportSetting::page_default()];
         self.nodes.insert(id, Arc::new(node));
         self.dirty.touch(id);
         self.pages.push(id);

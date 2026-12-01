@@ -247,8 +247,10 @@ fn fs(in: HostOut) -> @location(0) vec4<f32> {
 
     // Past the curve nothing bends and no light falls: the frosted backdrop, dithered.
     if (d >= depth + bevel) {
-        let flat = ditherize(sample_backdrop(frag_px, lod).rgb, frag_px);
-        return vec4<f32>(flat * coverage, coverage);
+        let base = sample_backdrop(frag_px, lod);
+        let flat = ditherize(base.rgb, frag_px);
+        let alpha = max(base.a, max(flat.r, max(flat.g, flat.b)));
+        return vec4<f32>(min(flat, vec3<f32>(alpha)) * coverage, alpha * coverage);
     }
 
     // The curve's outward direction: away from its core, turned by `splay` towards the way away
@@ -282,6 +284,8 @@ fn fs(in: HostOut) -> @location(0) vec4<f32> {
     let add = clamp(host.user0.y, 0.0, 1.0) * (rim + sheen);
 
     // Premultiplied output: the item pipeline blends with `One / OneMinusSrcAlpha`.
-    let straight = col + vec3<f32>(add);
-    return vec4<f32>(straight * coverage, coverage);
+    let v = col + vec3<f32>(add);
+    let backdrop_a = sample_backdrop(frag_px, lod).a;
+    let alpha = max(backdrop_a, max(v.r, max(v.g, v.b)));
+    return vec4<f32>(min(v, vec3<f32>(alpha)) * coverage, alpha * coverage);
 }

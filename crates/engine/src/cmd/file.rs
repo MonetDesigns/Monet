@@ -355,6 +355,31 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// 导出目标是页面节点、且页面的 `Show in exports` 打开时，整页图要带上的底色。
+/// 导出图层（不是页面）不受页面开关影响，仍按常规透明底走。
+fn page_export_background(doc: &Document, ids: &[NodeId]) -> Option<figcraft_color::Color> {
+    ids.iter().find_map(|id| match doc.node(*id).map(|n| &n.kind) {
+        Some(NodeKind::Page { background, show_in_exports: true, .. }) => Some(*background),
+        _ => None,
+    })
+}
+
+/// SVG 整页导出时把页面底色垫在根节点下。`area` 是页面的内容范围，和 `viewBox` 同一坐标。
+fn svg_with_background(svg: String, area: figcraft_geom::Rect, bg: figcraft_color::Color) -> String {
+    let Some(i) = svg.find("<svg") else { return svg };
+    let Some(j) = svg[i..].find('>') else { return svg };
+    let [r, g, b, a] = bg.to_rgba8();
+    let rect = format!(
+        r##"<rect x="0" y="0" width="{}" height="{}" fill="#{r:02X}{g:02X}{b:02X}" fill-opacity="{}"/>"##,
+        area.width(),
+        area.height(),
+        f64::from(a) / 255.0
+    );
+    let mut out = svg;
+    out.insert_str(i + j + 1, &rect);
+    out
+}
+
 /// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
 /// empty for the other formats).
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
@@ -362,15 +387,25 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
     if ids.is_empty() {
         return Err(nothing());
     }
-    let drawn = drawn_layers(doc, ids, setting);
+    // 页面节点自己的框是 0×0（页面是无限画布），拿它取景会把原点也算进去。页面导出改成按
+    // 页面的顶层子层取景；底色仍从页面节点读（`page_export_background`）。
+    let page_target = ids.iter().copied().find(|id| doc.node(*id).is_some_and(|n| n.is_page()));
+    let targets: Vec<NodeId> = match page_target.and_then(|p| doc.node(p)) {
+        Some(page) => page.children.clone(),
+        None => ids.to_vec(),
+    };
+    if targets.is_empty() {
+        return Err(nothing());
+    }
+    let drawn = drawn_layers(doc, &targets, setting);
     if setting.format.is_vector() {
         figcraft_render::check_export_depth(doc, &drawn).map_err(|e| EngineError::Other(e.to_string()))?;
     }
-    let area = export_area(doc, ids, setting).ok_or_else(nothing)?;
+    let area = export_area(doc, &targets, setting).ok_or_else(nothing)?;
     // The layers' own area unless an option or a slice says otherwise.
     let own_area = setting.contents_only
         && !setting.include_bounding_box
-        && !ids.iter().any(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Slice)));
+        && !targets.iter().any(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Slice)));
     match setting.format {
         // SVG and PDF colours are sRGB: a Display P3 file exports converted (out-of-gamut colours clip).
         ExportFormat::Svg => {
@@ -384,6 +419,10 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
                 figcraft_svg::SvgError::Empty => nothing(),
                 other => EngineError::Other(other.to_string()),
             })?;
+            let svg = match page_export_background(doc, ids) {
+                Some(bg) => svg_with_background(svg, area, bg),
+                None => svg,
+            };
             Ok((svg.into_bytes(), Vec::new()))
         }
         // Android colours are sRGB too.
@@ -402,17 +441,22 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
         }
         ExportFormat::Pdf => {
             let doc = &*doc.in_srgb();
-            // Frames export one page each; anything else shares one page.
-            let all_frames = own_area && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like()));
-            let groups: Vec<Vec<NodeId>> = if all_frames { ids.iter().map(|i| vec![*i]).collect() } else { vec![drawn] };
-            Ok((pdf_bytes(doc, &groups, &setting.print, (!own_area).then_some(area))?, Vec::new()))
+            // Frames export one page each; anything else shares one page. A page is never a set of
+            // frame pages: its whole canvas is one document.
+            let all_frames = page_target.is_none() && own_area && targets.iter().all(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like()));
+            let groups: Vec<Vec<NodeId>> = if all_frames { targets.iter().map(|i| vec![*i]).collect() } else { vec![drawn] };
+            Ok((pdf_bytes(doc, &groups, &setting.print, (!own_area).then_some(area), page_export_background(doc, ids))?, Vec::new()))
         }
         ExportFormat::Gif | ExportFormat::Webm | ExportFormat::PngZip | ExportFormat::Mp4 => {
             Err(EngineError::Disabled("file.export".into(), format!("{} is a Motion format; export the layer with its Motion setting", setting.format.label())))
         }
         _ => {
-            let mut pix = figcraft_render::render_area_for_export(doc, &drawn, area, scale)
-                .ok_or_else(|| EngineError::Other("render failed (empty or too large)".into()))?;
+            let page_bg = page_export_background(doc, ids);
+            let mut pix = match page_bg {
+                Some(bg) => figcraft_render::render_area_with_background(doc, &drawn, area, scale, bg),
+                None => figcraft_render::render_area_for_export(doc, &drawn, area, scale),
+            }
+            .ok_or_else(|| EngineError::Other("render failed (empty or too large)".into()))?;
             // The render is in the document's profile; the setting's profile converts the pixels
             // (out-of-gamut colors clip) and tags the file.
             let profile = setting.color_profile.resolve(doc.color_profile);

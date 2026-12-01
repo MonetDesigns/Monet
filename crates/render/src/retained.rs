@@ -51,6 +51,8 @@ struct Frame {
     only: Vec<NodeId>,
     background: Option<figcraft_color::Color>,
     dots: Option<crate::Dots>,
+    /// 页面底色显隐：和 dots 一样，换了就得重画。
+    skip_page_background: bool,
     /// 画布提示带（padding / spacing）：换了就要重画。
     bands: Vec<crate::Band>,
     scale: u64,
@@ -294,6 +296,7 @@ impl Retained {
             && last.solo == opts.solo
             && last.only == opts.only
             && last.background == opts.background
+            && last.skip_page_background == opts.skip_page_background
             && last.dots == opts.dots
             && last.bands == opts.bands
             && last.scale == snapped.scale.to_bits()
@@ -340,6 +343,7 @@ impl Retained {
             only: opts.only.clone(),
             background: opts.background,
             dots: opts.dots,
+            skip_page_background: opts.skip_page_background,
             bands: opts.bands.clone(),
             scale: view.scale.to_bits(),
             px,

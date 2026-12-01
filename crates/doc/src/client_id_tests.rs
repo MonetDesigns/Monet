@@ -114,6 +114,8 @@ fn pages_can_be_inserted_onto_a_page_less_base() {
         NodeId(C3 | 1),
         NodeKind::Page {
             background: figcraft_color::Color::DEFAULT_PAGE,
+            background_visible: true,
+            show_in_exports: true,
             flows: vec![],
             prototype: Default::default(),
             guides: vec![],
