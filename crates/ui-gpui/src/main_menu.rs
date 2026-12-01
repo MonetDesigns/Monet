@@ -342,12 +342,26 @@ pub(crate) fn build_level(prefix: &str, checked: &dyn Fn(&str) -> Option<bool>) 
     level
 }
 
+/// 顶层菜单的分组：每组的**第一行**顶上画一条分隔线。
+///
+/// 分隔线不在这里画，用的是各级子菜单、右键菜单、下拉同一套通用件：`Item::separator()`
+/// 只把 `separator_before` 立起来，`render` 里统一走 `menu_metrics::divider(w)`
+/// （4 pt + 1 pt 线 + 4 pt，`MENU_SEP_H`）。分组照 Figma：编辑命令 | 插件 | 偏好与帮助。
+const TOP_GROUPS: [usize; 2] = [7, 8];
+
 /// 顶层那 11 个菜单名（都是子菜单入口，没有命令，也没有勾选态）。
 pub(crate) fn top_level() -> Level {
     Level {
         // `TOP_MENUS` 是 `const`，只能放 `tr_noop`（英文）；**画的时候必须过 `tr`**，
         // 否则主菜单永远是英文（用户 2026-11-10：「主菜单的一些文本都还没有来得及本地化」）。
-        rows: TOP_MENUS.iter().map(|l| MenuRow::row(tr(l)).trail("▸")).collect(),
+        rows: TOP_MENUS
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let row = MenuRow::row(tr(l)).trail("▸");
+                if TOP_GROUPS.contains(&i) { row.separator() } else { row }
+            })
+            .collect(),
         items: TOP_MENUS.iter().map(|l| (l.to_string(), Act::Sub(l.to_string()))).collect(),
     }
 }
@@ -450,6 +464,16 @@ mod aim_integration_tests {
 
     fn anchor() -> Bounds<Pixels> {
         Bounds { origin: point(px(40.0), px(40.0)), size: size(px(24.0), px(24.0)) }
+    }
+
+    /// 顶层菜单的三个分组（编辑命令 | 插件 | 偏好与帮助）必须各带一条分隔线，而且用的是
+    /// 通用件：`separator_before` 立在行上，`render` 统一画 `menu_metrics::divider`。
+    #[test]
+    fn the_top_level_groups_are_separated() {
+        let l = top_level();
+        let seps: Vec<usize> = l.rows.iter().enumerate().filter(|(_, r)| r.separator_before).map(|(i, _)| i).collect();
+        assert_eq!(seps, vec![7, 8], "separator before Plugins and before Preferences");
+        assert_eq!(l.rows.len(), TOP_MENUS.len(), "a separator never becomes its own row");
     }
 
     /// 顶层卡片左上角 y = 40 + 24 + 4 = 68；第 i 行中心 y = 68 + 8 + 28i + 14。
