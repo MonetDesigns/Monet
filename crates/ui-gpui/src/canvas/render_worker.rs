@@ -2154,10 +2154,6 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
         job.page,
         figcraft_pipeline::ViewSpec::new(view.origin, view.scale, view.width, view.height),
     );
-    // The page colour and the checker are view-layer layers now. Clear the GPU frame to
-    // transparent, exactly like the CPU path's `skip_page_background`, so page alpha can never
-    // tint or clip the content and the glass reads the node's own fill / the content below it.
-    request.background = Some(figcraft_color::Color::TRANSPARENT);
     // R3a: the canvas has already enumerated the document-space units. Use the same 512 px grid;
     // a page with a frame-reading effect (glass/backdrop) is retried whole below, because tiling
     // cannot reproduce a reach wider than the bleed.
