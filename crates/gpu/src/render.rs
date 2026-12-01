@@ -1055,6 +1055,8 @@ struct ContentKeep {
     _textures: Vec<wgpu::Texture>,
     _buffers: Vec<wgpu::Buffer>,
     _view: wgpu::TextureView,
+    /// When the blur ran on a halved chain, this keeps the chain (and its params) alive until submit.
+    _chain: Option<BackdropResources>,
 }
 
 /// How far below frame resolution a blur of `sigma` must run: the smallest power of two that brings
@@ -2839,6 +2841,18 @@ impl Renderer {
     /// same `blur.wgsl` the shadow path uses. Radius is already in device pixels.
     fn blur_content(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView, width: u32, height: u32, radius: u32) -> Option<(wgpu::TextureView, ContentKeep)> {
         use wgpu::TextureUsages as U;
+        // A radius past two full-resolution passes is expensive at large zoom (a 25600% field asks
+        // for a 15360 px radius, i.e. sixty cascaded passes). Blur a halved chain instead: the tent
+        // scales exactly with resolution, so `sigma / 2^k` on a `2^k`-smaller frame is the same
+        // operator. The material upsamples it with one bilinear tap.
+        if radius > 4 * MAX_BLUR_SIGMA as u32 {
+            if let Some(res) = self.backdrop_resources(width, height, radius as f32 * 0.5, source) {
+                self.encode_backdrop_chain(encoder, &res, "layer-blur chain");
+                let view = res.pong_view.clone();
+                let keep = ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: view.clone(), _chain: Some(res) };
+                return Some((view, keep));
+            }
+        }
         let size = wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 };
         let make = |label: &'static str| {
             self.device.create_texture(&wgpu::TextureDescriptor {
@@ -2857,10 +2871,21 @@ impl Renderer {
         let ping_view = ping.create_view(&wgpu::TextureViewDescriptor::default());
         let pong_view = pong.create_view(&wgpu::TextureViewDescriptor::default());
         let mut buffers = Vec::with_capacity(2);
-        let inputs = [source, &ping_view];
-        let outputs = [&ping_view, &pong_view];
-        for (i, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
-            let params = [radius as i32, i32::from(i == 0), 0, 0];
+        // 半径超过一趟扫描的上限时，**不要钳**：把同一个核拆成 `passes` 趟级联，
+        // 每趟半径 `step = ceil(radius / passes) ≤ 256`。两个三角核卷起来仍是三角核，
+        // 支撑宽度相加，所以级联的总模糊量就是原半径，只是核更圆一点。
+        // （钳位的后果是：2048 px 的模糊只剩 256 px 软边、里面是清晰的——即「一块糊一块不糊」。）
+        let passes = radius.div_ceil(256).max(1);
+        let step = radius.div_ceil(passes);
+        let mut chain: Vec<(&wgpu::TextureView, &wgpu::TextureView)> = Vec::with_capacity(passes as usize * 2);
+        chain.push((source, &ping_view));
+        chain.push((&ping_view, &pong_view));
+        for _ in 1..passes {
+            chain.push((&pong_view, &ping_view));
+            chain.push((&ping_view, &pong_view));
+        }
+        for (i, (input, output)) in chain.into_iter().enumerate() {
+            let params = [step as i32, i32::from(i % 2 == 0), 0, 0];
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("layer-blur params"),
                 size: 16,
@@ -2895,7 +2920,7 @@ impl Renderer {
             buffers.push(buffer);
         }
         let view = pong_view.clone();
-        Some((view, ContentKeep { _textures: vec![ping, pong], _buffers: buffers, _view: pong_view }))
+        Some((view, ContentKeep { _textures: vec![ping, pong], _buffers: buffers, _view: pong_view, _chain: None }))
     }
 
     fn material_mips(&self, width: u32, height: u32, source: &wgpu::TextureView) -> MaterialMips {
@@ -4335,15 +4360,17 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     let per_doc = (plan.mat[0] * plan.mat[0] + plan.mat[1] * plan.mat[1]).sqrt();
                     // `u.blur` is the document blur radius; the CPU's sigma is radius / 2 and the
                     // tent pass takes `2 sigma`, so the pass radius is the radius in device pixels.
-                    let radius = tent_radius(plan.user[0] * per_doc * 0.5);
+                    // 这里**不能**用 `tent_radius`（它把半径钳在 256）：大缩放下半径上千像素，
+                    // 钳住就变成「一块糊、一块清晰」。交给 `blur_content` 按 256 一趟拆级联。
+                    let radius = (plan.user[0] * per_doc).max(0.0).round() as u32;
                     let content_view = content_target._target.view.clone();
                     drop(pass);
                     let (view, keep) = if radius == 0 {
-                        (content_view.clone(), ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: content_view })
+                        (content_view.clone(), ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: content_view, _chain: None })
                     } else if let Some((view, keep)) = self.blur_content(&mut encoder, &content_view, w, h, radius) {
                         (view.clone(), keep)
                     } else {
-                        (content_view.clone(), ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: content_view })
+                        (content_view.clone(), ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: content_view, _chain: None })
                     };
                     let (uniform, draw) = self.material_bind(w, h, plan, &view, &view);
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
