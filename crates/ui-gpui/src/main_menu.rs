@@ -32,7 +32,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
-/// 顶层菜单名——**逐字照 `ui-egui/src/menus.rs::TOP_MENUS`**（顺序、个数都不许改）。
+/// 顶层菜单名——顺序照 Figma 的菜单栏（`File … Help`，共 11 栏）。egui 侧从引擎的菜单目录
+/// 现算，没有同名常量可以逐字对照，所以这里以 Figma 为准。
 /// 它们同时是 `figcraft_engine::catalog::MENU` 里 `menu` 路径的第一段。
 /// 注意 `MENU` 里还有一组 `Tools`，那是工具栏的，不属于主菜单。
 pub(crate) const TOP_MENUS: [&'static str; 11] = [
