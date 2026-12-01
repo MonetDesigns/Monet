@@ -136,11 +136,11 @@ pub fn boundary_luminance(bg: Color, ratio: f32, lighter: bool) -> Option<f32> {
     if l.is_finite() && (0.0..=1.0).contains(&l) { Some(l) } else { None }
 }
 
-/// Binary-search the HSV brightness `v` (at fixed hue `h`, saturation `s`) whose fully-opaque
-/// colour, composited over `bg`, lands on luminance `target`. `None` when even v=1 cannot reach
-/// it (e.g. the light side of a saturated hue).
-fn solve_value(h: f32, s: f32, target: f32, lighter: bool) -> Option<f32> {
-    let lum = |v: f32| Hsb { h, s, b: v }.to_color().luminance();
+/// Binary-search the HSV brightness `v` (at fixed hue `h`, saturation `s`, and foreground
+/// `alpha`) whose colour, composited over `bg`, lands on luminance `target`. `None` when even
+/// v=1 cannot reach it (e.g. the light side of a saturated hue). `alpha = 1` is the opaque case.
+fn solve_value(h: f32, s: f32, target: f32, lighter: bool, alpha: f32, bg: Color) -> Option<f32> {
+    let lum = |v: f32| composite(Hsb { h, s, b: v }.to_color().with_alpha(alpha), bg).luminance();
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     let l0 = lum(0.0);
     let l1 = lum(1.0);
@@ -172,7 +172,9 @@ pub struct BoundaryPoint {
 
 /// Sweep saturation 0→1 in 0.02 steps and solve the matching brightness for the light and dark
 /// boundary luminances. This is the polyline drawn as the white "just passes" line on the square.
-pub fn boundary_line(bg: Color, ratio: f32, hue: f32) -> (Vec<BoundaryPoint>, Vec<BoundaryPoint>) {
+/// `alpha` is the **foreground** opacity: contrast (and therefore the line) changes when the
+/// colour is translucent, so the boundary is solved against the composited colour.
+pub fn boundary_line(bg: Color, ratio: f32, hue: f32, alpha: f32) -> (Vec<BoundaryPoint>, Vec<BoundaryPoint>) {
     let mut lighter = Vec::new();
     let mut darker = Vec::new();
     let l_light = boundary_luminance(bg, ratio, true);
@@ -180,12 +182,12 @@ pub fn boundary_line(bg: Color, ratio: f32, hue: f32) -> (Vec<BoundaryPoint>, Ve
     let mut s = 0.0_f32;
     while s <= 1.0 + 1e-6 {
         if let Some(target) = l_dark
-            && let Some(v) = solve_value(hue, s, target, false)
+            && let Some(v) = solve_value(hue, s, target, false, alpha, bg)
         {
             darker.push(BoundaryPoint { s, v });
         }
         if let Some(target) = l_light
-            && let Some(v) = solve_value(hue, s, target, true)
+            && let Some(v) = solve_value(hue, s, target, true, alpha, bg)
         {
             lighter.push(BoundaryPoint { s, v });
         }
@@ -286,7 +288,7 @@ pub fn perceptual_delta(c1: Color, c2: Color) -> f64 {
 /// white line" when AA is clicked. `None` when no boundary point is reachable in gamut.
 pub fn autocorrect_candidate(fg: Color, bg: Color, ratio: f32, hue: f32) -> Option<Color> {
     // e + .05 gives a safety margin so the result is comfortably over the line, never 4.4999.
-    let (lighter, darker) = boundary_line(bg, ratio + 0.05, hue);
+    let (lighter, darker) = boundary_line(bg, ratio + 0.05, hue, 1.0);
     let mut best: Option<(f64, Color)> = None;
     for p in lighter.iter().chain(darker.iter()) {
         let rgb = Hsb { h: hue, s: p.s, b: p.v }.to_color();

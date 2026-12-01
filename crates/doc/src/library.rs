@@ -314,6 +314,8 @@ impl Document {
             id,
             NodeKind::Page {
                 background: figcraft_color::Color::DEFAULT_PAGE,
+                background_visible: true,
+                show_in_exports: true,
                 flows: Vec::new(),
                 prototype: Default::default(),
                 guides: Vec::new(),

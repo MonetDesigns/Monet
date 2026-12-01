@@ -179,6 +179,9 @@ pub struct Options {
     /// A dot grid over the background, under the layers (a board's canvas; drawn only where the
     /// background is).
     pub dots: Option<Dots>,
+    /// 跳过页面自己的底色（Page 节颜色行的眼睛关掉时）。导出仍走 `background` / 页面底色的
+    /// 常规路径，不受这个开关影响。
+    pub skip_page_background: bool,
     /// 画布提示带（auto layout 的 padding / spacing）：铺在所属图层的填充**之后**、子层**之前**，
     /// 这样子层的抗锯齿边缘是与带子混色，而不是与画框/页面底色混色（否则边界会留一条白细线）。
     pub bands: Vec<Band>,
@@ -509,9 +512,14 @@ pub fn render_view_single(doc: &Document, page: NodeId, view: &View, opts: &Opti
 /// [`render_view_single`] as part of a render already started (one of its bands).
 fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Option<Pixmap> {
     let mut pix = new_pixmap(view.width, view.height)?;
-    let bg = opts.background.or_else(|| match doc.node(page).map(|p| &p.kind) {
-        Some(NodeKind::Page { background, .. }) => Some(*background),
-        _ => None,
+    let bg = opts.background.or_else(|| {
+        if opts.skip_page_background {
+            return None;
+        }
+        match doc.node(page).map(|p| &p.kind) {
+            Some(NodeKind::Page { background, .. }) => Some(*background),
+            _ => None,
+        }
     });
     if let Some(bg) = bg {
         pix.fill(paint::ts_color(bg));
@@ -678,6 +686,16 @@ pub fn render_area_for_export(doc: &Document, ids: &[NodeId], b: Rect, scale: f6
         return Some(pix);
     }
     render_area(doc, ids, b, scale)
+}
+
+/// [`render_area_for_export`] 先把 `background`（页面的底色）铺在最下面：整页导出时
+/// 页面底色和内容一起出图，且内容的抗锯齿边缘与底色混色，而不是后被拍上去。
+pub fn render_area_with_background(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, background: Color) -> Option<Pixmap> {
+    let fg = render_area_for_export(doc, ids, b, scale)?;
+    let mut out = new_pixmap(fg.width(), fg.height())?;
+    out.fill(paint::ts_color(background));
+    out.draw_pixmap(0, 0, fg.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    Some(out)
 }
 
 /// [`render_area`] with a [`shade::ShadeBoard`] the caller feeds: a miss renders the layer's backdrop

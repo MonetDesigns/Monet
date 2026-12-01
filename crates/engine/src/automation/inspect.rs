@@ -516,8 +516,10 @@ fn kind_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, 
             insert_prop(o, options, "vertices", || json!(network.vertices.len()));
             insert_prop(o, options, "segments", || json!(network.segments.len()));
         }
-        NodeKind::Page { background, flows, .. } => {
+        NodeKind::Page { background, background_visible, show_in_exports, flows, .. } => {
             insert_prop(o, options, "background", || json!(background.to_css_hex()));
+            insert_prop(o, options, "backgroundVisible", || json!(background_visible));
+            insert_prop(o, options, "showInExports", || json!(show_in_exports));
             if !flows.is_empty() {
                 insert_prop(o, options, "flows", || serde_json::to_value(flows).unwrap_or(Value::Null));
             }

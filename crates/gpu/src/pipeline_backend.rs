@@ -80,7 +80,14 @@ impl GpuBackend {
 
     fn scene_at(request: &RenderRequest, viewport: Viewport, materials: &Materials) -> Result<crate::scene::Scene, PipelineError> {
         match &request.scope {
-            RenderScope::Page(_) | RenderScope::Region(_) => Ok(crate::doc_scene::build_with(&request.document, request.page, &viewport, materials)),
+            RenderScope::Page(_) | RenderScope::Region(_) => {
+                let mut scene = crate::doc_scene::build_with(&request.document, request.page, &viewport, materials);
+                // `RenderRequest::background` is the frame's own backdrop, not the page colour.
+                // The canvas keeps the page colour in the view layer (checker + colour + content),
+                // so its request is transparent and the GPU must not bake the page colour in.
+                scene.clear = request.background.map(crate::scene::Rgba::from_color).unwrap_or(crate::scene::Rgba::TRANSPARENT);
+                Ok(scene)
+            }
             RenderScope::Node(id) => Ok(crate::doc_scene::build_subtree_with(&request.document, *id, &viewport, materials)),
             RenderScope::Selection(_) => {
                 Err(PipelineError::Unsupported("the GPU backend does not yet compose a multi-node selection in one frame".into()))
@@ -194,7 +201,12 @@ impl GpuBackend {
         // extra margin its strongest content material needs.
         let content_reach = full.material_content_reach().ceil() as u32;
         let bleed = plan.bleed.saturating_add(content_reach);
-        let cache = self.cache;
+        // A target-grid plan (`new_anchored` fell back because the viewport origin is not whole
+        // device pixels) keys tiles by their target cell, not by document position. Reusing such a
+        // tile after the viewport moves would paint another page area at the same cell, which is
+        // exactly the duplicated/ghosted content seen at fractional zooms. Only document-anchored
+        // plans may use the cache.
+        let cache = if plan.anchored { self.cache } else { None };
         let mut cached: Vec<Option<Vec<u8>>> = Vec::with_capacity(plan.tiles.len());
         for key in &plan.tiles {
             let hit = cache.and_then(|cache| cache.lock().ok().and_then(|mut cache| cache.get(key, bleed, &request.document)));

@@ -2838,24 +2838,26 @@ pub(crate) fn export(f: &RightFields, d: &PanelData, col: f32, n: &mut usize, cx
         }
         v
     };
-    let mixed = d.exports.is_none();
+    let mixed = d.exports.is_none() && !page_mode;
     let replace = with_ids(json!({ "props": { "exports": [figcraft_doc::ExportSetting::default()] } }));
-    let plus =
-        if mixed { icon_cmd(Icon::Plus, "node.set", replace, f, false) } else { icon_cmd(Icon::Plus, "export.add", with_ids(json!({})), f, false) };
+    // A page row exports the whole canvas, so its default setting has `contentsOnly` off; a layer's
+    // default stays on (only the layer itself).
+    let plus = if mixed {
+        icon_cmd(Icon::Plus, "node.set", replace, f, false)
+    } else if page_mode {
+        icon_cmd(Icon::Plus, "export.add", with_ids(json!({ "setting": { "contentsOnly": false } })), f, false)
+    } else {
+        icon_cmd(Icon::Plus, "export.add", with_ids(json!({})), f, false)
+    };
     // A display-only default row is never fabricated: export.update/remove work by index on
-    // stored settings. In page mode the Export button and preview must still show even when the
-    // page has no setting yet (the button falls back to PNG); only a non-page empty selection
-    // collapses to an empty section.
+    // stored settings. A page with no setting is the same empty Export section as a layer with
+    // none — the header's `+` adds the first real row.
     let rows = d.exports.clone().filter(|v| !v.is_empty()).unwrap_or_default();
     let has_rows = !rows.is_empty();
     // 页面导出只列静态图片格式；图层导出仍可以是 GIF / WebM / PNG frames / MP4。
     let format_list: &[figcraft_doc::ExportFormat] =
         if page_mode { &figcraft_doc::ExportFormat::ALL } else { &figcraft_doc::ExportFormat::WITH_ANIMATION };
-    // 整页还没有任何 ExportSetting 时，先画一条「可编辑的默认行」；改动任一字段会通过
-    // `export.add` 把这条设置真正写进页面节点，下一帧就变成普通的已存行。这样页面导出
-    // 不是只有一颗 PNG 按钮，而是和其他导出项一样能选尺寸 / 后缀 / 全部图片格式。
-    let synthetic_page_row = page_mode && !has_rows;
-    if !has_rows && !page_mode {
+    if !has_rows {
         return Section::empty(tr("Export"), plus);
     }
     let mut sec = PanelSection::new(tr("Export")).header_trail(plus);
@@ -2932,63 +2934,6 @@ pub(crate) fn export(f: &RightFields, d: &PanelData, col: f32, n: &mut usize, cx
             });
             sec = sec.child(field_row(fields, vec![dots, minus]));
         }
-    } else if synthetic_page_row {
-        // 页面节点还没有 ExportSetting：画一条默认行（1x / 空后缀 / PNG）。任何一次编辑都先
-        // `export.add` 把完整 setting 写进页面，之后这一行就从 `d.exports` 正常读回。
-        let suffix = f.row_field(
-            cx,
-            slot(n),
-            "",
-            RowEditCtx {
-                cmd: "export.add",
-                params: with_ids(json!({ "setting": { "size": "1x", "format": "png" } })),
-                key: "suffix",
-                scale: 1.0,
-                string_value: true,
-                paint: None,
-                nest: Some("setting"),
-                nest_key: None,
-                map: None,
-                paint_color: None,
-            },
-        );
-        suffix.update(cx, |te, _| te.set_placeholder(tr("Suffix")));
-
-        let mut sizes: Vec<(String, &'static str, Value)> = Vec::new();
-        for v in figcraft_doc::ExportSize::SCALES.iter() {
-            let label = figcraft_doc::ExportSize::Scale { value: *v }.label();
-            sizes.push((
-                label.clone(),
-                "export.add",
-                with_ids(json!({ "setting": { "size": label, "format": "png" } })),
-            ));
-        }
-        for s in ["512w", "512h"] {
-            sizes.push((
-                s.to_string(),
-                "export.add",
-                with_ids(json!({ "setting": { "size": s, "format": "png" } })),
-            ));
-        }
-        let formats: Vec<(String, &'static str, Value)> = format_list
-            .iter()
-            .copied()
-            .map(|format| {
-                (
-                    format.label().to_string(),
-                    "export.add",
-                    with_ids(json!({ "setting": { "size": "1x", "format": format.ext() } })),
-                )
-            })
-            .collect();
-        sec = sec.child(field_row(
-            vec![
-                pick_dropdown(f, "1x".to_string(), col, sizes).into_any_element(),
-                boxed_row_input(suffix),
-                pick_dropdown(f, "PNG".to_string(), col, formats).into_any_element(),
-            ],
-            Vec::<gpui::AnyElement>::new(),
-        ));
     }
 
     // ② Preview（egui `export_panel::preview`）：折叠行 + 120 pt 预览框。
@@ -3029,16 +2974,12 @@ pub(crate) fn export(f: &RightFields, d: &PanelData, col: f32, n: &mut usize, cx
     // ③ 唯一的导出按钮（egui `wide_button`）。它写每个选中层的 ExportSetting；
     //    GIF/WebM/PNG frames/MP4 只是行里的格式，不再有独立动画按钮。
     let name = d.header.as_ref().map(|h| h.layer_name.clone()).unwrap_or_default();
-    if has_rows || page_mode {
+    if has_rows {
         let (cmd, params, label): (&'static str, Value, SharedString) = if page_mode {
             let fmt = rows.first().map(|r| r.format).unwrap_or("png");
-            // A still page export composes its children; a Motion format exports the page's own
-            // timeline, so target the page node instead of its children.
-            let page_ids = if rows.first().is_some_and(|r| r.is_animation) {
-                d.page_node.into_iter().collect()
-            } else {
-                d.page.as_ref().map(|p| p.export_ids.clone()).unwrap_or_default()
-            };
+            // 整页导出以页面节点为目标（不是它的子层）：引擎按页面画布的范围取景，并在
+            // `Show in exports` 打开时把页面底色铺在最下面。动画格式同样用页面节点。
+            let page_ids: Vec<figcraft_doc::NodeId> = d.page_node.into_iter().collect();
             // The preview uses the page's first ExportSetting; the actual export must match it.
             // Carry the stored scale, colour profile and the advanced flags into file.export instead
             // of exporting at 1x / default profile while the preview shows the configured setting.
@@ -3054,7 +2995,9 @@ pub(crate) fn export(f: &RightFields, d: &PanelData, col: f32, n: &mut usize, cx
                     params["fps"] = json!(row.fps);
                 }
             }
-            ("file.export", params, tr("Export page").into())
+            let page_name = d.page.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+            let label = if page_name.is_empty() { tr("Export page").into() } else { trf("Export {name}", &[("name", &page_name)]).into() };
+            ("file.export", params, label)
         } else if target.len() == 1 && !name.is_empty() {
             ("file.exportLayers", json!({ "ids": &target }), trf("Export {name}", &[("name", &name)]).into())
         } else {
@@ -6111,7 +6054,29 @@ pub(crate) fn page(f: &RightFields, d: &PanelData, row_w: f32, n: &mut usize, wi
         Vec::new(),
         crate::popovers::PaintPickerExtras::default(),
     );
-    sec = sec.child(field_row_full(crate::popovers::with_button_bounds(cf, swatch_hit)));
+    // 眼睛在颜色行最右：关掉只影响画布显示（透明棋盘格露出来），不改页面颜色本身。
+    let eye = icon_cmd(
+        if p.background_visible { Icon::Eye } else { Icon::EyeOff },
+        "page.setBackground",
+        json!({ "visible": !p.background_visible }),
+        f,
+        false,
+    );
+    sec = sec.child(field_row_full_trailing(crate::popovers::with_button_bounds(cf, swatch_hit), vec![eye]));
+
+    // Figma 把 `Show in exports` 放在页面底色下面：导出整页时是否带上底色。页面还没有任何
+    // 导出设置时不显示（没有东西可导出，也就谈不上导出的底色）。
+    if d.exports.is_some() {
+        let cmds = f.cmds.clone();
+        let cb = Checkbox::new("page-show-in-exports")
+            .label(tr("Show in exports"))
+            .checked(p.show_in_exports)
+            .text_xs()
+            .on_change(move |next, _w, _cx| {
+                cmds.push(Cmd { id: "page.setBackground", params: Some(json!({ "showInExports": *next })) });
+            });
+        sec = sec.child(field_row_full(cb));
+    }
     let mut out = vec![Section::Full(sec)];
 
     // ② Variable modes（egui `page_variable_modes`，页面自己的模式；Auto = 集合默认模式）。
@@ -6119,13 +6084,8 @@ pub(crate) fn page(f: &RightFields, d: &PanelData, row_w: f32, n: &mut usize, wi
         out.push(Section::Full(variable_modes_rows(f, &p.variable_modes, row_w)));
     }
 
-    // ③ Color profile（egui keeps this as local UI state and opens a dialog; GPUI 用
-    // `file.colorProfile` 命令；`node.set {"colorProfile": …}` 不是节点属性）。
-    let profiles: Vec<(String, &'static str, Value)> =
-        figcraft_color::ColorProfile::ALL.iter().map(|cp| (cp.label().to_string(), "file.colorProfile", json!({ "profile": cp.id() }))).collect();
-    out.push(Section::Full(
-        PanelSection::new(tr("Color profile")).child(field_row_full(pick_dropdown(f, p.profile.clone(), row_w, profiles))),
-    ));
+    // ③ Color profile 已按用户 2026-11-30 的要求删除：页面节只留底色、变量模式、本地样式、
+    // 导出。`file.colorProfile` 命令仍在（文件级色彩配置不是节点属性），只是不再占页面一节。
 
     // ④ Local styles（egui `style_picker::local_styles`）──────────────────────────────────
     // ⛔ 不要把上游 `page_section` 的 `Open variables` / `Local variables` 小节整段抄回来：

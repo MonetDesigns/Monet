@@ -107,10 +107,21 @@ pub fn specs() -> Vec<CommandSpec> {
             // The copy keeps the page's colour, flows (pointing at the copied frames), prototype settings and guides.
             let guides = doc.get(src)?.guides.clone();
             doc.get_mut(np)?.guides = guides;
-            if let NodeKind::Page { background, flows, prototype, guides, .. } = doc.get(src)?.kind.clone()
-                && let NodeKind::Page { background: b, flows: f, prototype: pr, guides: g, .. } = &mut doc.get_mut(np)?.kind
+            let exports = doc.get(src)?.exports.clone();
+            if let NodeKind::Page { background, background_visible, show_in_exports: export_bg, flows, prototype, guides, .. } = doc.get(src)?.kind.clone()
+                && let NodeKind::Page {
+                    background: b,
+                    background_visible: bv,
+                    show_in_exports: se,
+                    flows: f,
+                    prototype: pr,
+                    guides: g,
+                    ..
+                } = &mut doc.get_mut(np)?.kind
             {
                 *b = background;
+                *bv = background_visible;
+                *se = export_bg;
                 *g = guides;
                 *f = flows
                     .into_iter()
@@ -118,6 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect();
                 *pr = prototype;
             }
+            doc.get_mut(np)?.exports = exports;
             // Keep the new page right after the source.
             if let Some(si) = doc.pages.iter().position(|x| *x == src) {
                 doc.pages.retain(|x| *x != np);
@@ -138,11 +150,24 @@ pub fn specs() -> Vec<CommandSpec> {
             doc.pages.insert(k, id);
             ok()
         }),
-        spec!("page.setBackground", "Page background", "{id?, color}", true, |s, p| {
-            let c = color(p, "color").ok_or_else(|| bad("page.setBackground", "`color` required"))?;
+        spec!("page.setBackground", "Page background", "{id?, color?, visible?, showInExports?} (at least one of color / visible / showInExports)", true, |s, p| {
+            let c = color(p, "color");
+            let visible = boolean(p, "visible");
+            let show_in_exports = boolean(p, "showInExports");
+            if c.is_none() && visible.is_none() && show_in_exports.is_none() {
+                return Err(bad("page.setBackground", "`color`, `visible` or `showInExports` required"));
+            }
             let id = page_target(s, "page.setBackground", p)?;
-            if let NodeKind::Page { background, .. } = &mut s.doc_mut()?.get_mut(id)?.kind {
-                *background = c;
+            if let NodeKind::Page { background, background_visible, show_in_exports: export_bg, .. } = &mut s.doc_mut()?.get_mut(id)?.kind {
+                if let Some(c) = c {
+                    *background = c;
+                }
+                if let Some(v) = visible {
+                    *background_visible = v;
+                }
+                if let Some(v) = show_in_exports {
+                    *export_bg = v;
+                }
             }
             ok()
         }),

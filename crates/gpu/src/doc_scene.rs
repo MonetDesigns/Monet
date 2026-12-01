@@ -96,8 +96,10 @@ pub fn build_with(doc: &Document, page: NodeId, view: &Viewport, materials: &Mat
         scene.unsupported("page", "this page is not in the document");
         return scene;
     };
-    if let NodeKind::Page { background, .. } = &page_node.kind {
-        scene.clear = Rgba::from_color(*background);
+    if let NodeKind::Page { background, background_visible, .. } = &page_node.kind {
+        // A hidden page background must still clear to transparent, otherwise the GPU path would
+        // paint the page colour even though the canvas is supposed to show the checker behind it.
+        scene.clear = if *background_visible { Rgba::from_color(*background) } else { Rgba::TRANSPARENT };
     }
     let view_xf = view.affine();
     let scale = {

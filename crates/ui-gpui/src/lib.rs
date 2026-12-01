@@ -7752,7 +7752,7 @@ impl Render for CanvasView {
 
         // 名字变短时还会露出旧后缀。几何（`label_rename_rect`）不受影响。
         let renaming_label = self.inline_rename.as_ref().filter(|r| r.target == InlineRenameTarget::Label).and_then(|r| r.ids.first().copied());
-        let CanvasOutput { image, overview, live, painter, bg, in_flight, retired } =
+        let CanvasOutput { image, overview, live, painter, bg, checker, in_flight, retired } =
             canvas::show(&mut self.app, &mut self.worker, ppp, &t, renaming_label);
 
         if let Some(real) = saved_doc
@@ -7780,6 +7780,20 @@ impl Render for CanvasView {
         // 贴图：整页图像重投影到当前视图。
 
         let mut layers: Vec<gpui::AnyElement> = Vec::new();
+
+        // 透明页棋盘格是**背景层**：整块视口一张材质，按页面坐标画，垫在最底下。
+        // 它不进整页贴图、不进 overview、不参与内容光栅化；页面颜色也在这张材质里
+        // 覆盖在棋盘格之上。不透明页面只画页面色，不画格子。
+        if let Some(checker) = checker {
+            layers.push(
+                gpui::canvas(|_, _, _| (), move |b, _, window, _| crate::canvas::paint_checker(window, b, &checker))
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size_full()
+                    .into_any_element(),
+            );
+        }
 
         // 整页兜底图垫在最下面：清晰贴图盖住的部分看不见它，没盖住的那条露出来的是它。
         // 平移时于是没有一帧是空白 —— 新区域"一拖过去就已经在那儿"了。
@@ -9233,6 +9247,9 @@ impl Render for CanvasView {
             [rgb(figcraft_engine::ToolId::Pen), rgb(figcraft_engine::ToolId::Brush), rgb(figcraft_engine::ToolId::Pencil)]
         };
 
+        // 底部工具栏按**窗口**居中，不跟着画布（左右面板宽度）移动。`canvas_x/canvas_w` 仍
+        // 留给画布自己的定位；这里传 0 和窗口宽，`pill_left` 就是窗口中心。
+        let window_w = f32::from(vp.width);
         let bar = toolbar::bar(
             self.app.session.tool.tool,
             &self.tool_last,
@@ -9241,8 +9258,8 @@ impl Render for CanvasView {
             self.motion,
             self.fields.right_tab() == 2,
             self.app.session.active_read_only(),
-            canvas_x,
-            canvas_w,
+            0.0,
+            window_w,
             on_intent.clone(),
             board,
             self.board_panel,
@@ -9259,7 +9276,7 @@ impl Render for CanvasView {
             .ds()
             .ok()
             .and_then(|ds| ds.vector_edit.as_ref().map(|ve| ve.tool))
-            .map(|vtool| toolbar::vector_edit_bar(vtool, vector_more, canvas_x, canvas_w, on_intent.clone()));
+            .map(|vtool| toolbar::vector_edit_bar(vtool, vector_more, 0.0, window_w, on_intent.clone()));
 
         // Draw mode (the segment before Design) owns a toolbar too (参考实现 `drawing_toolbar`).
         // It is gated on the **mode**, not on the tool: picking Pen/Pencil inside Design must not
@@ -9281,7 +9298,7 @@ impl Render for CanvasView {
                             .find_map(|id| doc.node(*id).and_then(|n| n.stroke.brush.as_ref()).map(|b| b.preset.clone()))
                     });
                     let brush = selected.or_else(|| self.app.session.tool.brush_style.preset.as_ref().map(|b| b.preset.to_string()));
-                    toolbar::drawing_bar(t, style, brush.as_deref(), canvas_x, canvas_w, on_intent.clone())
+                    toolbar::drawing_bar(t, style, brush.as_deref(), 0.0, window_w, on_intent.clone())
                 })
             } else {
                 None
@@ -9532,8 +9549,6 @@ impl Render for CanvasView {
             // (`用户 2026-11-06`：缩放窗口时飞出菜单、主菜单、右键菜单、Actions 面板都要跟着动).
 
             let canvas_left = dock.center_x();
-
-            let canvas_w = self.app.canvas.rect.width();
 
             let canvas_h = self.app.canvas.rect.height();
 
@@ -9995,7 +10010,7 @@ impl Render for CanvasView {
                     // caret 对齐——这是工具组自己的菜单，不跟工具栏同宽（用户 2026-11-16 澄清：
                     // 「与工具栏同宽」说的是**动作库搜索面板**，不是这里的工具组飞出）。
 
-                    let pill_left = canvas_left + (canvas_w - bar_w) / 2.0;
+                    let pill_left = ((vw - bar_w) / 2.0).max(m);
 
                     let caret = toolbar::caret_left(toolbar::groups(board), *key, board, self.pane.draw_mode).unwrap_or(0.0);
 
@@ -10048,7 +10063,7 @@ impl Render for CanvasView {
 
                         let h = cell + 2.0 * pad;
 
-                        let pill_left = canvas_left + (canvas_w - bar_w) / 2.0;
+                        let pill_left = ((vw - bar_w) / 2.0).max(m);
 
                         let caret = toolbar::caret_left(toolbar::groups(board), key, board, self.draw_mode).unwrap_or(0.0);
 
@@ -10127,9 +10142,9 @@ impl Render for CanvasView {
 
                     let (w, h) = crate::board_picker::size();
 
-                    let anchor = canvas_left + (canvas_w + bar_w) / 2.0;
+                    let anchor = (vw + bar_w) / 2.0;
 
-                    let x = (anchor - w).min(canvas_left + canvas_w - w - 8.0).max(canvas_left + 8.0).max(m);
+                    let x = (anchor - w).min(vw - w - 8.0).max(8.0).max(m);
 
                     let y = (pill_top - 8.0 - h).max(m);
 
@@ -10153,7 +10168,7 @@ impl Render for CanvasView {
 
                     // Recompute from the *current* pill position so the palette follows on resize.
 
-                    let left = (canvas_left + (canvas_w - bar_w) / 2.0).max(m);
+                    let left = ((vw - bar_w) / 2.0).max(m);
 
                     let bottom = pill_top - 8.0;
 
