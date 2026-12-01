@@ -387,12 +387,21 @@ pub(crate) struct PopupReqs {
     last_toggle: Rc<std::cell::RefCell<Option<(u64, String, usize)>>>,
     /// 渲染帧号（`sync_open` 每帧 +1），只为上面的同帧覆盖提供帧标识。
     frame: Rc<std::cell::Cell<u64>>,
+    /// 请求固定归属到哪个窗口（默认 `windows::current()`）。材质设置窗里的色块必须把取色器
+    /// 开在**主窗口**右边：不钉住的话请求归属到材质窗自己，取色器会把材质窗的内容替换掉。
+    owner: Option<u64>,
 }
 
 impl PopupReqs {
     pub(crate) fn request(&self, w: crate::popovers::WindowState) {
-        self.slot.borrow_mut().push((crate::windows::current(), w));
+        let owner = self.owner.unwrap_or_else(crate::windows::current);
+        self.slot.borrow_mut().push((owner, w));
         self.cmds.wake();
+    }
+
+    /// 把后续的开窗请求固定归属到 `owner`（见字段注释）。
+    pub(crate) fn with_owner(self, owner: u64) -> Self {
+        Self { owner: Some(owner), ..self }
     }
 
     /// 这个触发按钮打开的窗口现在是否开着（用于 `.active(...)`）。
@@ -748,6 +757,9 @@ pub(crate) struct RightFields {
     /// Local styles 列表的拖动排序状态（egui `ListDrag::in_order` + `drop_move` → `style.move`）：
     /// 渲染期写入每行的落点表，事件期解析插入缝。
     local_styles_ui: std::rc::Rc<std::cell::RefCell<crate::panels::right::sections::LocalStyleUi>>,
+    /// 变体属性的拖动排序状态（Figma 拖动把手 / 上游 `ListDrag` + `editProperty {index}`）。
+    /// `None` = 没在拖；`Some` 时每帧按落点画 2 pt 插入线。
+    variant_prop_drag: std::rc::Rc<std::cell::RefCell<Option<crate::panels::right::component::VariantPropDragState>>>,
     /// Local styles 列表的 Tab 焦点句柄（键盘导航 / a11y）。
     local_style_focus: gpui::FocusHandle,
     /// A3: the Comments panel's local state (filter / sort / search / open thread).
@@ -881,7 +893,7 @@ pub(crate) struct RightFields {
     /// click whenever the one-shot `set_root` did not land, which is the "button does nothing" bug.
     popup_slot: Rc<std::cell::RefCell<Vec<(u64, crate::popovers::WindowState)>>>,
     /// 当前打开的窗口种类（根视图每帧写回）：触发按钮的选中态与「再点一次关闭」都读它。
-    popup_open_trigger: Rc<std::cell::RefCell<Option<String>>>,
+    pub(crate) popup_open_trigger: Rc<std::cell::RefCell<Option<String>>>,
     /// 渲染帧号 + 本帧开窗请求，见 `PopupReqs::toggle` 的同帧覆盖（不再丢弃第二次刷新）。
     popup_frame: Rc<std::cell::Cell<u64>>,
     popup_last_toggle: Rc<std::cell::RefCell<Option<(u64, String, usize)>>>,
@@ -1450,6 +1462,7 @@ impl RightFields {
             local_style_rename_input: std::rc::Rc::new(std::cell::RefCell::new(None)),
             local_style_folded: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new())),
             local_styles_ui: std::rc::Rc::new(std::cell::RefCell::new(crate::panels::right::sections::LocalStyleUi::default())),
+        variant_prop_drag: std::rc::Rc::new(std::cell::RefCell::new(None)),
             local_style_focus: cx.focus_handle(),
             comment_ui: std::rc::Rc::new(std::cell::RefCell::new(crate::comments::CommentUi::default())),
             new_note_focus: std::rc::Rc::new(std::cell::RefCell::new(None)),
@@ -2100,6 +2113,7 @@ impl RightFields {
             close_req: self.popup_close_req.clone(),
             frame: self.popup_frame.clone(),
             last_toggle: self.popup_last_toggle.clone(),
+            owner: None,
         }
     }
 

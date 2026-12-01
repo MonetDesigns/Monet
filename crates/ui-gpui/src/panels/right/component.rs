@@ -11,11 +11,13 @@
 
 use super::data::{BindingData, ComponentData, ComponentDef, ComponentProp, PanelData};
 use super::sections::{bindable, icon_cmd, icon_row, open_detached_with, pick_dropdown, slot, window_open_button};
-use crate::panels::{RightFields, RowEditCtx};
-use crate::widgets::{Icon, IconButton, PanelSection, field_row, field_row_full, field_row_full_trailing, pt, rgba, sublabel_row, tokens};
+use crate::panels::{Cmd, RightFields, RowEditCtx};
+use crate::widgets::{
+    Icon, IconButton, PanelSection, block_row, field_row, field_row_full, field_row_full_trailing, pt, rgba, sublabel_row, tokens,
+};
 use figcraft_doc::NodeId;
 use figcraft_i18n::tr;
-use gpui::{App, Div, IntoElement, SharedString, div, prelude::*, px};
+use gpui::{App, Context, Div, IntoElement, Render, SharedString, Window, div, prelude::*, px};
 use serde_json::{Value, json};
 
 /// Component / Instance 节（`None` = 选中的不是组件相关节点）。
@@ -195,10 +197,27 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
     ));
 
     // ── ① 变体属性（Figma `properties_ui` 的 variants 循环）────────────────────
-    // 一行：类型图标 + 可改名 + 设置（Edit property）+ 删除；值摘要画在下一行，值的改名 / 新增
-    // 全在 Edit property 窗口里（上游 `prop_edit_window`，与 Figma 一致）。之前把值列表塞在
-    // 行下展开，占满右栏、且值一多就换行成一片，窗口化后右栏只剩两行摘要。
-    for (name, values) in &c.variants {
+    // 一行：拖拽把手（左侧类型图标）+ 可改名 + 设置（Edit property）+ 删除；值摘要画在下一行，
+    // 值的改名 / 新增全在 Edit property 窗口里（上游 `prop_edit_window`，与 Figma 一致）。
+    // 拖左侧图标可排序（上游 `ListDrag` + `component.editProperty {index}`；只在变体属性之间排，
+    // 共享属性保持引擎顺序 —— Figma 的 Component properties 也是拖动把手重排）。
+    let drag_state = f.variant_prop_drag.clone();
+    if !cx.has_active_drag() {
+        // 松手在列表外 / Esc：GPUI 的拖动已经结束，清掉残留的插入线。
+        *drag_state.borrow_mut() = None;
+    }
+    let drag_now = drag_state.borrow().clone();
+    let variant_count = c.variants.len();
+    // 真正的落点（拖到自身前后 = 不动，不画线）。
+    let drop_slot = drag_now.as_ref().and_then(|s| {
+        let slot = s.insert_before?;
+        if slot == s.from || slot == s.from + 1 {
+            None
+        } else {
+            Some(slot)
+        }
+    });
+    for (i, (name, values)) in c.variants.iter().enumerate() {
         // 默认值：默认变体（左上角）里该属性自己的值。候选值列表的顺序与默认变体无关，
         // 拿 `values.first()` 会显示一个根本不是默认变体的值（CodeRabbit PR #18）。
         let default = c.variant_defaults.get(name).cloned().or_else(|| values.first().cloned()).unwrap_or_default();
@@ -231,23 +250,109 @@ fn property_rows(f: &RightFields, c: &ComponentData, cx: &mut App, n: &mut usize
             c.component_candidates.clone(),
         );
         let delete = icon_cmd(Icon::Minus, "component.deleteProperty", json!({ "id": owner.0, "name": name }), f, false);
-        let mut line = div().flex().flex_row().items_center().gap(pt(8.0)).w_full();
-        line = line
-            .child(crate::widgets::icon::paint_in_slot(Icon::ComponentSet, 14.0, Some(rgba(t.text_secondary))))
-            .child(div().w(px(84.0)).flex_none().child(name_edit))
-            .child(div().flex_1().min_w(px(0.0)));
-        out.push(field_row_full_trailing(line, vec![edit, delete.into_any_element()]));
-        // 值摘要（上游 `properties_ui` 的 "values on a line under the name, as text"）。
-        out.push(field_row_full(
-            div()
-                .pl(pt(22.0))
-                .pb(pt(2.0))
-                .text_size(pt(10.0))
-                .text_color(rgba(t.text_secondary))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(SharedString::from(values.join(", "))),
-        ));
+        // 拖动把手：只有左侧 14 pt 图标区能起拖，名字输入框 / 右侧按钮不受影响（Figma 同）。
+        let grip_drag = drag_state.clone();
+        let grip = div()
+            .id(("variant-prop-grip", i as u64))
+            .flex_none()
+            .w(px(14.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(gpui::CursorStyle::OpenHand)
+            .on_drag(VariantPropDrag { from: i, name: SharedString::from(name.clone()) }, move |d, _offset, _window, cx| {
+                *grip_drag.borrow_mut() = Some(VariantPropDragState { from: d.from, insert_before: None });
+                cx.new(|_| VariantPropGhost { name: d.name.clone() })
+            })
+            .child(crate::widgets::icon::paint(Icon::ComponentSet, rgba(t.text_secondary), 14.0));
+        // Figma 的属性行是**单行灰底胶囊**：`◇ Property 1 · 文本, base, Variant3`。
+        // 名字与值同一行、值前缀一个 `·`，没有第二行值摘要（Figma 右栏 240pt 宽时行高 28）。
+        let values_text = values.join(", ");
+        let header = div()
+            .w_full()
+            .h(px(28.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(pt(6.0))
+            .pl(pt(6.0))
+            .pr(pt(6.0))
+            .rounded(pt(5.0))
+            .bg(rgba(t.field))
+            .hover(|s| s.bg(rgba(t.hover)))
+            .child(grip)
+            .child(div().w(px(84.0)).flex_none().h_full().flex().items_center().child(name_edit))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(pt(3.0))
+                    .child(div().flex_none().text_size(pt(10.0)).text_color(rgba(t.text_secondary)).child("·"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(pt(10.0))
+                            .text_color(rgba(t.text_secondary))
+                            .child(SharedString::from(values_text)),
+                    ),
+            )
+            .child(edit)
+            .child(delete);
+        // 整块（标题行 + 值摘要）都是落点：拖到块的上下半区决定插在它前 / 后。
+        let move_state = drag_state.clone();
+        let drop_state = drag_state.clone();
+        let drop_cmds = f.cmds.clone();
+        let mut block = div()
+            .id(("variant-prop-block", i as u64))
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pb(px(6.0))
+            .when(drag_now.as_ref().is_some_and(|s| s.from == i), |d| d.opacity(0.45))
+            .on_drag_move::<VariantPropDrag>(move |ev, window, _cx| {
+                // Figma 单行胶囊以行中线为界：上半插到本行之前，下半插到之后。
+                let after = ev.event.position.y > ev.bounds.origin.y + px(14.0);
+                let insert = if after { i + 1 } else { i };
+                let mut st = move_state.borrow_mut();
+                if let Some(s) = st.as_mut()
+                    && s.insert_before != Some(insert)
+                {
+                    s.insert_before = Some(insert);
+                    drop(st);
+                    window.refresh();
+                }
+            })
+            .on_drop::<VariantPropDrag>(move |d, window, _cx| {
+                let Some(st) = drop_state.borrow_mut().take() else { return };
+                let Some(slot) = st.insert_before else { return };
+                // 插槽是「全列表下标」；去掉被拖的那一项后，才是引擎要的 `index`
+                // （`order.retain(...)` 再 `insert(index)`，见 engine props.rs）。
+                if slot != st.from && slot != st.from + 1 {
+                    let index = if slot > st.from { slot - 1 } else { slot };
+                    drop_cmds.push(Cmd {
+                        id: "component.editProperty",
+                        params: Some(json!({ "id": owner.0, "name": d.name.to_string(), "index": index })),
+                    });
+                }
+                window.refresh();
+            })
+            .child(header);
+        // 插入线画在两块之间：落在第 i 块上沿，或最后一块的下沿（2 pt 强调色，与列表拖动一致）。
+        if drop_slot == Some(i) {
+            block = block.child(div().absolute().left(px(8.0)).right(px(8.0)).top(px(-1.0)).h(px(2.0)).bg(rgba(t.accent)));
+        }
+        if drop_slot == Some(variant_count) && i + 1 == variant_count {
+            block = block.child(div().absolute().left(px(8.0)).right(px(8.0)).bottom(px(-1.0)).h(px(2.0)).bg(rgba(t.accent)));
+        }
+        out.push(block_row(block));
     }
 
     // ── ② 共享属性（lizard `shared` 循环）───────────────────────────────────────
@@ -540,6 +645,7 @@ fn current_variant_rows(f: &RightFields, c: &ComponentData) -> Vec<crate::widget
     let mut out: Vec<crate::widgets::FieldRow> = Vec::new();
     out.push(field_row_full(div().text_size(pt(11.0)).text_color(rgba(tokens().text_secondary)).child(tr("Current variant"))));
     for (name, values) in &c.variants {
+        // Figma：属性名小字在左，下拉在右（本机 Figma 126 实测，不是上下排列）。
         let label = div()
             .w(px(84.0))
             .flex_none()
@@ -1016,6 +1122,44 @@ fn slot_fill_control(f: &RightFields, c: &ComponentData, p: &ComponentProp) -> g
         rows.push((tr("Reset slot").to_string(), "instance.resetSlot", json!({ "id": slot_id.0 })));
     }
     pick_dropdown(f, label, 0.0, rows).into_any_element()
+}
+
+/// 变体属性拖动排序的载荷：`from` 是属性在 `c.variants` 里的下标。
+struct VariantPropDrag {
+    from: usize,
+    name: SharedString,
+}
+
+/// 拖动排序的落点状态：`insert_before` 是「全列表插槽」下标（0..=n，插在第 i 项之前），
+/// 只在本次拖动有效；松手时换算成引擎 `editProperty` 的 `index`。
+#[derive(Clone, Debug)]
+pub(crate) struct VariantPropDragState {
+    pub from: usize,
+    pub insert_before: Option<usize>,
+}
+
+/// 拖动时跟着指针的幽灵：类型图标 + 属性名（Figma / 上游 `drag_ghost` 的小胶囊）。
+struct VariantPropGhost {
+    name: SharedString,
+}
+
+impl Render for VariantPropGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(pt(6.0))
+            .px(pt(8.0))
+            .py(pt(4.0))
+            .rounded(pt(5.0))
+            .bg(rgba(t.panel))
+            .border_1()
+            .border_color(rgba(t.accent))
+            .child(crate::widgets::icon::paint(Icon::ComponentSet, rgba(t.text_secondary), 12.0))
+            .child(div().text_size(pt(11.0)).text_color(rgba(t.text)).child(self.name.clone()))
+    }
 }
 
 /// 布尔属性的勾选框（lizard `widgets::checkbox`）：方框 + 勾 + True/False。

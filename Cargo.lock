@@ -2769,6 +2769,7 @@ dependencies = [
  "figcraft-gpu",
  "figcraft-i18n",
  "figcraft-layout",
+ "figcraft-pipeline",
  "figcraft-render",
  "figcraft-text",
  "gpui",

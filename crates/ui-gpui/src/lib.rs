@@ -816,6 +816,10 @@ pub struct PaneState {
     /// 当前打开的弹出层（菜单 / 取色器）；`None` 表示没打开。render 时画在最上层。
     popup: Option<Popup>,
 
+    /// 挂在 `popup` 旁边的**第二层**浮层：材质设置窗里点色块开出的取色器就是它。
+    /// 以前所有浮层共用一个槽，取色器会把设置窗顶掉（用户 2026-11-30 指出）。
+    popup_side: Option<Popup>,
+
     /// 变量编辑器**独立于 `popup`**（egui 的 `app.ui.variables`：不是 dialog，与主菜单等并存）。
     /// 关掉时只把 `variables_open` 置 false、**保留实体**，这样 Full/Floating、窗口位置、
     /// 选中行、分组折叠都能跨开关记住；再点按钮直接复用，不重建 `WindowState`。
@@ -1551,6 +1555,7 @@ impl CanvasView {
             last_col: 0.0,
 
             popup: None,
+            popup_side: None,
 
             variables_editor: None,
 
@@ -6560,6 +6565,17 @@ impl CanvasView {
             this.update(cx, |cv, _| cv.register_image(uid, bytes))
         }));
 
+        // 取色器挂在设置窗旁边，不顶掉它（用户 2026-11-30：点开效果设置窗、再点颜色，
+        // 取色器把设置窗覆盖了）。设置窗留在 `popup`，取色器进 `popup_side`，画在它左边。
+        if w.kind() == popovers::WindowKind::Color
+            && matches!(&self.popup, Some(Popup::Window(base)) if base.kind() != popovers::WindowKind::Color)
+        {
+            self.popup_side = Some(Popup::Window(w));
+            cx.notify();
+            return;
+        }
+        // 换第一层时把挂着的第二层丢掉，避免旧取色器留在槽里。
+        self.popup_side = None;
         self.popup = Some(Popup::Window(w));
 
         cx.notify();
@@ -7127,6 +7143,21 @@ impl CanvasView {
 
     fn close_popup(&mut self, cx: &mut Context<Self>) {
         crate::widgets::dropdown::set_active_menu(None);
+        // 第二层（挂在设置窗上的取色器）先关：点外面只收起取色器，设置窗留着。
+        if let Some(Popup::Window(w)) = self.popup_side.take() {
+            if w.kind() == popovers::WindowKind::Color
+                && take_pick_owner_on_close(&mut self.pick_owner, self.pane_wid)
+                && (self.app.session.tool.picked.take().is_some() || self.app.session.tool.pick_only)
+            {
+                self.app.session.tool.pick_only = false;
+                self.run_command("tool.move", serde_json::json!({}), cx);
+            }
+            cx.notify();
+            // 触发标识要清掉：`sync_open` 只在**所有**浮层都关时才清，而这里第一层还开着，
+            // 不清的话再点同一个色块只会走「已开 → 关」，取色器永远打不开第二次。
+            *self.fields.popup_open_trigger.borrow_mut() = None;
+            return;
+        }
 
         // A closed thread also clears the panel's highlight; a closed cursor chat sends the
         // empty text that takes the message down for everyone else.
@@ -7380,9 +7411,12 @@ impl Render for CanvasView {
         // The canvas eyedropper samples into `tool.picked`; hand the sample to the open picker.
         // Deferred: the picker's callback updates this entity, which cannot run inside render.
         if let Some(picked) = self.app.session.tool.picked.take() {
-            let cb = match &self.popup {
+            let cb = match &self.popup_side {
                 Some(Popup::Window(w)) if w.kind() == popovers::WindowKind::Color => w.color_on_pick(),
-                _ => None,
+                _ => match &self.popup {
+                    Some(Popup::Window(w)) if w.kind() == popovers::WindowKind::Color => w.color_on_pick(),
+                    _ => None,
+                },
             };
             if let Some(cb) = cb {
                 let c = popovers::picker_c32(picked);
@@ -8746,7 +8780,9 @@ impl Render for CanvasView {
 
                 // 不把这一次按键再送给引擎或文字编辑。
 
-                if e.keystroke.key == "escape" && matches!(&this.popup, Some(Popup::Window(_))) {
+                if e.keystroke.key == "escape"
+                    && (matches!(&this.popup, Some(Popup::Window(_))) || matches!(&this.popup_side, Some(Popup::Window(_))))
+                {
                     this.close_popup(cx);
 
                     cx.notify();
@@ -9651,7 +9687,16 @@ impl Render for CanvasView {
                     els.extend(main_menu::render(mm, vw, vh, hover, click));
                 }
 
-                Popup::Window(w) => els.extend(w.render(cx, window, vp, dismiss.clone(), drag_start, drag_move.clone(), right_edge)),
+                Popup::Window(w) => {
+                    let base_w = w.width();
+                    els.extend(w.render(cx, window, vp, dismiss.clone(), drag_start.clone(), drag_move.clone(), right_edge));
+                    // 第二层：取色器画在设置窗的**左边**（用户 2026-11-30 定的位置），
+                    // 两张卡不重叠，右栏也照旧可用。
+                    if let Some(Popup::Window(sw)) = &mut self.pane.popup_side {
+                        let edge = px(f32::from(right_edge) - base_w - 8.0);
+                        els.extend(sw.render(cx, window, vp, dismiss.clone(), drag_start, drag_move.clone(), edge));
+                    }
+                }
 
                 Popup::CommentDraft { state } => {
                     let state = state.clone();

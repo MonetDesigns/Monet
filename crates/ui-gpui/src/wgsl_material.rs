@@ -185,8 +185,37 @@ pub fn pack_node_uniforms(binding: &WgslMaterialBinding, exports: &fx::EngineExp
     (id, u, frost)
 }
 
-/// One discoverable shader in the fixed directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The material's control values in `@fx param` **declaration order**, packed for the item
+/// contract's `host.user0..user3` (see `figcraft_gpu::scene::MaterialNode::user`).
+///
+/// Values are the raw numbers the panel shows: a shader that declares `@fx param u.blur ... 12`
+/// reads `12`, and applies its own scale. Host controls are skipped — the host consumes those, they
+/// are not the material's inputs. A binding saved before a control existed falls back to that
+/// control's declared default, so an old document keeps rendering with sensible numbers.
+pub fn item_user_block(binding: &WgslMaterialBinding) -> [f32; 16] {
+    let mut specs: Vec<fx::ParamSpec> = params_for(&binding.path).into_iter().filter(|p| !p.host).collect();
+    // `params_for` hands back the registry's own order, which is the parser's map order — for
+    // `noise.wgsl` that is alphabetical (`color_a`, `color_b`, … `density`, `kind`, …), so a
+    // material reading `user0.x` as "kind" would get "color_a". The contract is *declaration*
+    // order, so sort by where each `@fx param` line sits in the file. A material whose source
+    // cannot be read keeps the registry order.
+    if let Ok(source) = std::fs::read_to_string(&binding.path) {
+        let at = |spec: &fx::ParamSpec| {
+            source
+                .find(&format!("@fx param {}", spec.field))
+                .or_else(|| source.find(&spec.field))
+                .unwrap_or(usize::MAX)
+        };
+        specs.sort_by_key(at);
+    }
+    let mut out = [0.0f32; 16];
+    for (i, spec) in specs.into_iter().take(16).enumerate() {
+        out[i] = binding.params.get(&spec.field).copied().unwrap_or(spec.default) as f32;
+    }
+    out
+}
+
+/// One discoverable shader in the fixed directory.#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WgslFile {
     /// Display name (file stem, or file name when stems collide).
     pub name: String,
@@ -282,6 +311,46 @@ pub fn scan_dir(dir: &Path) -> Vec<WgslFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_user_block_follows_declaration_order_not_the_registry_order() {
+        // 三个控件的声明顺序（size, density, alpha）与字典序（alpha, density, size）不同，也和
+        // `params_for` 交回的注册表顺序不同：槽位必须按声明来，否则材质读到的全是别人的值。
+        const ORDERED: &str = r#"
+// @fx id ordered
+// @fx param u.size float 1 400 1 40 "Size"
+// @fx param u.density float 0 100 1 50 "Density"
+// @fx param u.alpha float 0 1 0.01 1 "Alpha"
+@fragment
+fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, px);
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("figcraft_wgsl_order_{}.wgsl", std::process::id()));
+        std::fs::write(&tmp, ORDERED).unwrap();
+        let mut b = binding_for(&tmp.to_string_lossy());
+        b.params.insert("u.size".into(), 120.0);
+        b.params.insert("u.density".into(), 25.0);
+        b.params.insert("u.alpha".into(), 0.75);
+        let block = item_user_block(&b);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(&block[..3], &[120.0, 25.0, 0.75], "slots follow the @fx param lines");
+    }
+
+    #[test]
+    fn item_user_block_follows_declaration_order_and_skips_hosts() {
+        let tmp = std::env::temp_dir().join(format!("figcraft_wgsl_user_{}.wgsl", std::process::id()));
+        std::fs::write(&tmp, SHADER).unwrap();
+        let mut b = binding_for(&tmp.to_string_lossy());
+        b.params.insert("U.gain".into(), 80.0);
+        let block = item_user_block(&b);
+        let _ = std::fs::remove_file(&tmp);
+        // `U.gain` is the only non-host control: first slot, raw value, not the mapped 0.8.
+        assert_eq!(block[0], 80.0, "controls land in declaration order, raw");
+        assert_eq!(block[1], 0.0, "unused slots are zero");
+        // The host control (`U.frost`) has no slot at all, so a shader that also declares host
+        // controls still sees its own controls from slot 0.
+    }
 
     #[test]
     fn binding_round_trips_through_json() {
@@ -380,5 +449,21 @@ struct U { gain : f32, frost : f32, };
         // Isolation: the shared registry is untouched by this node's edit.
         let reg = fx::shared().lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(reg.param_value(&id, "U.gain"), Some(50.0), "global registry keeps its default");
+    }
+
+    /// 颜色的四个通道共享 `color` 组：面板据此把它们合成**一行**通用色块，
+    /// 而不是四条 R/G/B/A 滑杆（那是绕过 `ColorField` 自己拼一套输入）。
+    #[test]
+    fn the_shadow_colour_channels_share_one_colour_group() {
+        let path = material_dir().join("shadow.wgsl").to_string_lossy().into_owned();
+        let specs = params_for(&path);
+        let color: Vec<_> = specs.iter().filter(|p| p.group == "color").collect();
+        assert_eq!(
+            color.len(),
+            4,
+            "rgb+a are one group: {:?}",
+            specs.iter().map(|p| (&p.field, &p.group)).collect::<Vec<_>>()
+        );
+        assert!(color.iter().all(|p| p.field.starts_with("u.color_")), "{:?}", color.iter().map(|p| &p.field).collect::<Vec<_>>());
     }
 }

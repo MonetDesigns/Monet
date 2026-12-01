@@ -1,220 +1,210 @@
-// FigCraft — 投影 / 内阴影（外置 WGSL，contract v2「整层效果」通道）。
+// FigCraft — 外阴影 / 投影（item 契约材质）。内阴影是另一份：`inner_shadow.wgsl`。
 //
-// 对照图：Figma 画布引擎 `compiled_wasm.wasm`（126.11.11 构建）里的三条阴影路径。
+// 对照 Figma 画布引擎 126.12.8 `compiled_wasm.wasm` 里的三段 shader，逐函数搬：
 //
-//   ① ROUNDED_RECTANGLE_BLUR / RECTANGLE_BLUR —— 圆角矩形的**解析**阴影，一遍、不读纹理。
-//      顶点把 quad 四边各外扩 `blurRadius`；片元拿到 (frag - shadowCenter)/blurRadius。
-//      `i(x)` 是三角核的累积分布（-1..0 是 0.5(x+1)^2，0..1 是 0.5-0.5x(x-2)），
-//      两条边的 i 相减就是 1D 覆盖；圆角用 4 采样的角部积分 `aa()` 近似。
-//      也就是说 Figma 的矩形阴影核 = **两次 box（三角核）**，不是高斯，也不是我们 CPU
-//      路径的 3-box。`e()` 在最后给 2/255 的抖动（shadow 也抖，不只是渐变）。
+//   ① ROUNDED_RECTANGLE_BLUR_FRAGMENT —— 圆角矩形的**解析**覆盖，不读纹理。
+//      - `i(x)`：三角核的累积分布，-1..0 是 0.5(x+1)^2，0..1 是 0.5-0.5x(x-2)，外面 0/1；
+//      - `l(v)`：(i(x0)-i(x1))*(i(y0)-i(y1))，两条边的 i 相减就是 1D 覆盖；
+//      - `aa(v, half, corner)`：圆角沿主轴 4 采样，权重 k(t)=max(0,1-|t|)，每个采样点用
+//        `n()` 做角部积分；采样区间被夹在 [-1,1]（核的支撑）里；
+//      - 快速路径：点落在 `half - (corner + 1)` 以内直接返回 1，不跑积分。
+//      坐标是**除以 blur 半径**的，所以 quad 要外扩 blur（Figma 在顶点阶段做，host 的
+//      `expand` 做同一件事）。
+//   ② MASK_KNOCKOUT_SHADOW_TILE —— `texture(shadow) * float(mask.a == 0.)`：挖空是**二值**。
+//      宿主框的覆盖率这边解析算得出来，所以不需要 mask 纹理：`1 - step(0.5, caster)`。
+//   ③ MASK_INNER_SHADOW_TILE —— `(1 - mask.a) * content.a * uColor`。
+//   ④ 抖动 `e()`：±1/255 再 `min(abs(c), 1)`。大模糊靠这个压色带，投影也抖。
 //
-//   ② MASK_KNOCKOUT_SHADOW_TILE —— 非矩形：mask 走 clamp 感知的 blur 链，
-//      `mix(blurred*binary(alpha==0), ...)`；`useBinaryKnockoutMask` 走二值挖空。
-//   ③ MASK_INNER_SHADOW_TILE —— `(1 - blurredMask.a) * shape.a * color`。
-//
-// 本文件：analytic=1 走 ①（矩形/圆角矩形 1:1，也是 Figma 自己给 frame 用的那条），
-// analytic=0 走 ②③（形状来自 `content.a`，文本/矢量/椭圆用这条）。
-//
-// 接线（当前 runner 还差这一步，见 docs/figma-canvas-engine-wgsl.md）：
-//   content : 本层内容，**预乘 alpha**，含 mip 链，覆盖外扩后的整块区域；
-//   fields  : 形状 SDF（R 距离 / GB 法线 / A 覆盖），和 glass 同一张；
-//   rect    : 比节点四边各外扩 reach = max(|offset|, blur, spread) + 4px；
-//   合成    : 输出整层的 straight alpha；子树已烤进 content，所以**不要**再叠一层 `Step::Over`。
-//             pass 的 target 以画布现有像素为底、走 ALPHA_BLENDING，除一次 over 就是对的。
-
-struct Uniforms {
-    resolution     : vec2<f32>,
-    regionOriginPx : vec2<f32>,
-    nodeSizePx     : vec2<f32>,
-    cornerRadii    : vec4<f32>,   // 文档单位 [tl, tr, br, bl]（shade_gpu 就是这么打的）
-    kind           : f32,         // 0 = 投影，1 = 内阴影
-    dx             : f32,         // 文档 px
-    dy             : f32,
-    blur           : f32,         // 文档 px —— Figma 的 blurRadius，三角核半宽
-    spread         : f32,         // 文档 px —— 外扩 shadowBounds，不改 blur
-    color_r        : f32,
-    color_g        : f32,
-    color_b        : f32,
-    color_a        : f32,
-    knockout       : f32,         // 投影：1 = 被本层遮住的部分不画（Figma 默认）
-    analytic       : f32,         // 1 = 圆角矩形解析路径
-    dpr            : f32,
-};
-
-@group(0) @binding(0) var content : texture_2d<f32>;
-@group(0) @binding(1) var fields  : texture_2d<f32>;
-@group(0) @binding(2) var samp    : sampler;
-@group(0) @binding(3) var<uniform> u : Uniforms;
+// 单位：`host.metrics.x` = 每个文档单位多少设备像素，`host.metrics.y` 是它的倒数，
+// `host.metrics.z` = quad 外扩了多少文档 px（本地坐标减掉它才是节点左上角）。
+// 控件走 `host.user0..user2`，按下面的声明顺序装。
 
 // @fx id shadow
 // @fx label Shadow
 // @fx stage layer
-// @fx reach u.blur
+// @fx expand u.blur u.spread u.dx u.dy
 // NOTE: @fx param 的 token 之间只能有一个空格（parse_param 先 splitn 再过滤空串）。
-// @fx param u.kind float 0 1 1 0 "Kind (0 drop 1 inner)"
 // @fx param u.dx float -500 500 1 0 "Offset X"
 // @fx param u.dy float -500 500 1 0 "Offset Y"
 // @fx param u.blur float 0 200 1 8 "Blur"
 // @fx param u.spread float -200 200 1 0 "Spread"
-// @fx param u.color_r float 0 1 0.01 0 "Color R"
-// @fx param u.color_g float 0 1 0.01 0 "Color G"
-// @fx param u.color_b float 0 1 0.01 0 "Color B"
-// @fx param u.color_a float 0 1 0.01 0.25 "Color A"
+// 颜色四个通道共享 `color` 组：面板把这一组合成**一行**通用色块（点色块开取色器），
+// 不再摊成四条滑杆。uniform 那边仍是连续的 4 个 float，即一个 vec4。
+// @fx group u.color_r color
+// @fx group u.color_g color
+// @fx group u.color_b color
+// @fx group u.color_a color
+// @fx param u.color_r float 0 1 0.01 0 "Red"
+// @fx param u.color_g float 0 1 0.01 0 "Green"
+// @fx param u.color_b float 0 1 0.01 0 "Blue"
+// @fx param u.color_a float 0 1 0.01 0.25 "Alpha"
 // @fx param u.knockout float 0 1 1 1 "Knockout"
-// @fx param u.analytic float 0 1 1 1 "Analytic Rect"
 
-const DITHER: f32 = 0.007843; // 2/255 — Figma 的 e()
+const SAMPLES: i32 = 4;
+const DITHER: f32 = 0.003922; // 1/255
 
-struct VSOut {
-    @builtin(position) pos : vec4<f32>,
-    @location(0) uv : vec2<f32>,
-};
-
-@vertex
-fn vs(@builtin(vertex_index) vi : u32) -> VSOut {
-    var corners = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    var out : VSOut;
-    let xy = corners[vi];
-    out.pos = vec4<f32>(xy, 0.0, 1.0);
-    out.uv = vec2<f32>((xy.x + 1.0) * 0.5, (1.0 - xy.y) * 0.5);
-    return out;
-}
-
-fn texel_uv(uv : vec2<f32>) -> vec2<f32> {
-    let t = 0.5 / max(u.resolution, vec2<f32>(1.0, 1.0));
-    return clamp(uv, t, vec2<f32>(1.0, 1.0) - t);
-}
-
-fn dither3(c : vec3<f32>, frag : vec2<f32>) -> vec3<f32> {
-    let h = fract(sin(dot(frag, vec2<f32>(12.9898, 78.233))) * 43758.547);
-    let o = (h - 0.5) * DITHER;
-    return min(abs(c + vec3<f32>(o, o, o)), vec3<f32>(1.0, 1.0, 1.0));
-}
-
-/// Figma 的 `i(x)`：三角核（两次 box）的 CDF，x 以 blurRadius 为单位。
-fn edge_cdf(x : f32) -> f32 {
-    if (x <= -1.0) { return 0.0; }
-    if (x < 0.0) { return 0.5 * (x + 1.0) * (x + 1.0); }
-    if (x < 1.0) { return 0.5 - 0.5 * x * (x - 2.0); }
+// 三角核的累积分布（Figma 的 `i`）。
+fn cdf(x: f32) -> f32 {
+    if (x < -1.0) {
+        return 0.0;
+    } else if (x < 0.0) {
+        return 0.5 * (x + 1.0) * (x + 1.0);
+    } else if (x < 1.0) {
+        return 0.5 - 0.5 * x * (x - 2.0);
+    }
     return 1.0;
 }
 
-/// 一条轴上的覆盖：矩形 [-half, half] 在 d 处的解析积分。
-fn axis_cov(d : f32, half : f32) -> f32 {
-    return edge_cdf(d + half) - edge_cdf(d - half);
+// 采样权重（Figma 的 `k`）。
+fn tent(t: f32) -> f32 {
+    return max(0.0, 1.0 - abs(t));
 }
 
-/// Figma `aa()` 的角部积分：沿垂直于主轴的 p 方向取 4 个样本，
-/// 每个样本的边线位置由圆角弧给出（`u = half_o - q + sqrt(q^2 - t^2)`）。
-fn corner_edge_cov(o : f32, p : f32, half_o : f32, half_p : f32, q : f32) -> f32 {
-    let t = min(half_p - q - abs(p), 0.0);
-    let u = half_o - q + sqrt(max(q * q - t * t, 0.0));
-    return edge_cdf(o + u) - edge_cdf(o - u);
+// 角部沿一个轴的积分（Figma 的 `n`）：圆心在 `corner`，半宽 `half`，点距轴 `p`。
+fn corner_integral(o: f32, p: f32, q: f32, half: f32, span: f32) -> f32 {
+    let t = min(span - q - abs(p), 0.0);
+    let u = half - q + sqrt(max(0.0, q * q - t * t));
+    return cdf(o + u) - cdf(o - u);
 }
 
-fn corner_cov(o : f32, p : f32, half_o : f32, half_p : f32, q : f32) -> f32 {
-    let lo = clamp(p - half_p, -1.0, 1.0);
-    let hi = clamp(p + half_p, -1.0, 1.0);
-    if (hi <= lo) { return 0.0; }
-    let step = (hi - lo) * 0.25;
-    var acc = 0.0;
-    var wsum = 0.0;
-    var t = lo + step * 0.5;
-    for (var i = 0; i < 4; i = i + 1) {
-        let w = max(0.0, 1.0 - abs(t));
-        acc = acc + corner_edge_cov(o, p - t, half_o, half_p, q) * w;
-        wsum = wsum + w;
-        t = t + step;
-    }
-    if (wsum <= 0.0) { return 0.0; }
-    return acc / wsum * (edge_cdf(hi) - edge_cdf(lo));
+// Figma 的 `z(j, x, q, y) = n(j, x, q, y.x, y.y)`。
+fn corner_y(o: f32, p: f32, q: f32, h: vec2<f32>) -> f32 {
+    return corner_integral(o, p, q, h.x, h.y);
 }
 
-/// 圆角矩形被三角核模糊后的覆盖；p/half/q 都以 blurRadius 为单位。
-fn rect_coverage(p : vec2<f32>, half : vec2<f32>, q : f32) -> f32 {
-    // Figma 的快路：离边超过一个 blurRadius + 圆角，内部就是 1。
-    if (all(abs(p) < half - vec2<f32>(q + 1.0))) { return 1.0; }
-    if (q < 0.01) {
-        return axis_cov(p.x, half.x) * axis_cov(p.y, half.y);
-    }
+// Figma 的 `w(j, x, q, y) = n(x, j, q, y.y, y.x)`。
+fn corner_x(o: f32, p: f32, q: f32, h: vec2<f32>) -> f32 {
+    return corner_integral(p, o, q, h.y, h.x);
+}
+
+// 圆角矩形的覆盖率（Figma 的 `aa`）：沿主轴取 4 个采样点，每个点做角部积分。
+fn rounded_coverage(p: vec2<f32>, half: vec2<f32>, corner: f32) -> f32 {
+    var sum = 0.0;
+    var weight = 0.0;
     if (abs(p.x) > abs(p.y)) {
-        return corner_cov(p.x, p.y, half.x, half.y, q);
+        // Figma：`clamp(-1, p.y-half.y, p.y+half.y)` —— 把积分的固定端点 -1/+1 夹进节点的
+        // **整个 y 区间**（不是角部区间），得到这一段里真正落在核支撑内的那部分。
+        let lo = clamp(-1.0, p.y - half.y, p.y + half.y);
+        let hi = clamp(1.0, p.y - half.y, p.y + half.y);
+        if (lo == hi) {
+            return 0.0;
+        }
+        let step = (hi - lo) / f32(SAMPLES);
+        var t = lo + step * 0.5;
+        for (var i = 0; i < SAMPLES; i++) {
+            let w = tent(t);
+            sum += corner_y(p.x, p.y - t, corner, half) * w;
+            weight += w;
+            t += step;
+        }
+        return sum * ((cdf(hi) - cdf(lo)) / weight);
     }
-    return corner_cov(p.y, p.x, half.y, half.x, q);
-}
-
-/// 该像素所在象限的圆角（文档单位）。cornerRadii = [tl, tr, br, bl]。
-fn quadrant_corner(p : vec2<f32>) -> f32 {
-    if (p.x >= 0.0) {
-        return select(u.cornerRadii.y, u.cornerRadii.z, p.y >= 0.0);
+    let lo = clamp(-1.0, p.x - half.x, p.x + half.x);
+    let hi = clamp(1.0, p.x - half.x, p.x + half.x);
+    if (lo == hi) {
+        return 0.0;
     }
-    return select(u.cornerRadii.x, u.cornerRadii.w, p.y >= 0.0);
+    let step = (hi - lo) / f32(SAMPLES);
+    var t = lo + step * 0.5;
+    for (var i = 0; i < SAMPLES; i++) {
+        let w = tent(t);
+        sum += corner_x(p.x - t, p.y, corner, half) * w;
+        weight += w;
+        t += step;
+    }
+    return sum * ((cdf(hi) - cdf(lo)) / weight);
 }
 
-fn unpack(p : vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(p.rgb / max(p.a, 1e-5), p.a);
+// 圆角矩形（已含 spread）在文档 px 下的覆盖率；`blur` 是核半宽，也是坐标单位。
+fn coverage(p: vec2<f32>, half: vec2<f32>, corner: f32, blur: f32) -> f32 {
+    if (blur < 0.5) {
+        // 没有模糊：二值矩形，圆角用距离场判，避免大圆角时方角外溢。
+        let q = abs(p) - half + vec2(corner);
+        // 圆角矩形的有符号距离：内部要得到**负值**。只写 `length(max(q,0)) - corner` 在
+        // corner == 0 时内部恒等于 0，`step` 会把整块内部判成外部（这就是之前“整块不画”的原因）。
+        let d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+        return select(0.0, 1.0, d < 0.0);
+    }
+    let v = p / blur;
+    let h = half / blur;
+    let c = corner / blur;
+    if (all(abs(v) < h - vec2(c + 1.0))) {
+        return 1.0;
+    }
+    // Figma 的 `l()`：直接乘两条边的累积分布。
+    if (corner < 0.5) {
+        // `aa()` 不能用于 corner == 0 —— 它的采样区间是 `[p.y-corner, p.y+corner]`，corner 为 0
+        // 时宽度为 0，整条覆盖塌成 0。
+        return (cdf(v.x + h.x) - cdf(v.x - h.x)) * (cdf(v.y + h.y) - cdf(v.y - h.y));
+    }
+    return rounded_coverage(v, h, c);
 }
 
-/// straight-alpha 的 src over dst。
-fn over(dst : vec4<f32>, src : vec4<f32>) -> vec4<f32> {
-    let a = src.a + dst.a * (1.0 - src.a);
-    if (a <= 1e-5) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
-    return vec4<f32>((src.rgb * src.a + dst.rgb * dst.a * (1.0 - src.a)) / a, a);
+// Figma 的 `e`：±1/255 抖动后夹回 [0,1]。
+fn dithered(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    let k = px - floor(px / 64.0) * 64.0; // 先把坐标卷回 0..64，避免 sin 在大参数上掉精度
+    let n = fract(sin(dot(vec2(12.9898, 78.233), k)) * 43758.5453);
+    let g = (n - 0.5) * (2.0 * DITHER);
+    return min(abs(c + vec3(g)), vec3(1.0));
 }
 
-/// mask 路径的模糊级：半径 2^L 像素取 level L（和 glass 的 frost 同一条链）。
-fn blur_lod(radius_px : f32) -> f32 {
-    return log2(max(radius_px, 1.0));
+// 宿主自己的圆角（`host.corners` = [tl, tr, br, bl]，文档 px），按片元所在的象限取一个。
+// 影子不再有自己的半径控件：Figma 的 `ROUNDED_RECTANGLE_BLUR` 画的就是宿主形状，半径跟形状走，
+// `spread` 才是在它之上的增减。
+fn corner_at(q: vec2<f32>) -> f32 {
+    let r = host.corners;
+    let right = q.x > 0.0;
+    let bottom = q.y > 0.0;
+    let top = select(r.x, r.y, right);
+    let down = select(r.w, r.z, right);
+    return select(top, down, bottom);
 }
 
 @fragment
-fn fs(in : VSOut) -> @location(0) vec4<f32> {
-    let frag = u.regionOriginPx + in.uv * max(u.resolution, vec2<f32>(1.0, 1.0));
-    let centre = 0.5 * u.nodeSizePx;
-    let off = vec2<f32>(u.dx, u.dy) * u.dpr;
+fn fs(@location(0) uv : vec2<f32>, @location(1) px : vec2<f32>) -> @location(0) vec4<f32> {
+    let nu = normalize(host.c1.xy - host.c0.xy);
+    let nv = normalize(host.c3.xy - host.c0.xy);
+    let d = px - host.c0.xy;
+    // 本地坐标（设备 px，自**节点**左上角）：quad 比节点大 `expand`，先减掉。
+    let local = vec2(dot(d, nu), dot(d, nv)) - vec2(host.metrics.z * host.metrics.x);
+    let p = local * host.metrics.y; // 文档 px，自节点左上角
 
-    let size_px = max(u.nodeSizePx, vec2<f32>(1.0, 1.0));
-    let r_px = max(u.blur * u.dpr, 1.0);          // 三角核半宽（设备像素）
-    let half_px = 0.5 * size_px + u.spread * u.dpr;
+    let half = 0.5 * host.params.xy * host.metrics.y; // 节点半尺寸（文档 px）
+    // 控件槽位（删掉 u.kind 后整体前移一位）：user0 = dx, dy, blur, spread；
+    // user1 = r, g, b, a；user2 = knockout。
+    let kind = 0.0; // 这一份只做外阴影，内阴影是 inner_shadow.wgsl
+    let offset = vec2(host.user0.x, host.user0.y);
+    let blur = max(host.user0.z, 0.0);
+    let spread = host.user0.w;
+    let rgb = vec3(host.user1.x, host.user1.y, host.user1.z);
+    let alpha = host.user1.w;
+    let knockout = clamp(host.user2.x, 0.0, 1.0);
+    // q：0 = 节点中心。
+    let q = p - half;
+    let radius = max(corner_at(q), 0.0);
+    let corner = min(radius, min(half.x, half.y));
+    // 宿主框的覆盖率（不含 offset/spread）：解析算得出来，所以挖空不用 mask 纹理。
+    // `inside` = 这个片元在本节点自己的形状里（`mask.a == 1`），挖空就挖这一块。
+    // 宿主框是**硬边**：Figma 的 mask 是渲染出来的 alpha（约 1 px 抗锯齿），不是拿影子的 blur 去糊。
+    // 用 `blur` 算这条覆盖率会把节点边缘吃出一个 `blur` 宽的缺口（角上是一块四分之一圆的暗斑）。
+    let inside = step(0.5, coverage(q, half, corner, 0.0));
 
-    let content_c = unpack(textureSampleLevel(content, samp, texel_uv(in.uv), 0.0));
-    let cov_shape = textureSampleLevel(fields, samp, in.uv, 0.0).a;
-
-    let tint = vec4<f32>(u.color_r, u.color_g, u.color_b, u.color_a);
-    var shadow = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-
-    if (u.analytic > 0.5) {
-        // ① 解析圆角矩形（Figma 的 ROUNDED_RECTANGLE_BLUR）。
-        let p = (frag - centre - off) / r_px;
-        let half = half_px / r_px;
-        let q = max(quadrant_corner(p), 0.0) * u.dpr / r_px;
-        let cov = rect_coverage(p, half, min(q, min(half.x, half.y)));
-        // drop = cov × (1 - 形状)；inner = (1 - cov) × 形状。
-        let alpha = select(cov * (1.0 - cov_shape * u.knockout), (1.0 - cov) * cov_shape, u.kind > 0.5);
-        shadow = vec4<f32>(dither3(tint.rgb, frag), tint.a * clamp(alpha, 0.0, 1.0));
+    var a = 0.0;
+    if (kind < 0.5) {
+        // 投影：影子框 = 节点外扩 spread，然后整体平移 offset。
+        let shadow_half = max(half + vec2(spread), vec2(0.0));
+        let shadow_corner = min(max(radius + spread, 0.0), min(shadow_half.x, shadow_half.y));
+        let shadow = coverage(q - offset, shadow_half, shadow_corner, blur);
+        a = shadow * mix(1.0, 1.0 - inside, knockout);
     } else {
-        // ②③ mask 路径：content.a 就是形状覆盖（文本/矢量/椭圆的真实 alpha）。
-        let lod = blur_lod(u.blur * u.dpr);
-        let mask = textureSampleLevel(content, samp, texel_uv(in.uv - off / max(u.resolution, vec2<f32>(1.0, 1.0))), lod).a;
-        if (u.kind > 0.5) {
-            // 内阴影：(1 - 模糊 mask) × 形状覆盖。
-            let a = max(1.0 - mask, 0.0) * cov_shape;
-            shadow = vec4<f32>(dither3(tint.rgb, frag), tint.a * a);
-        } else {
-            let a = mask * (1.0 - cov_shape * u.knockout);
-            shadow = vec4<f32>(dither3(tint.rgb, frag), tint.a * a);
-        }
+        // 内阴影：只在节点内部、离边缘 blur 的地方亮起来（Figma 的 (1-mask)*content）。
+        let shadow_half = max(half - vec2(spread), vec2(0.0));
+        let shadow_corner = min(max(radius - spread, 0.0), min(shadow_half.x, shadow_half.y));
+        let shadow = 1.0 - coverage(q - offset, shadow_half, shadow_corner, blur);
+        a = shadow * inside;
     }
 
-    if (u.kind > 0.5) {
-        // 内阴影画在内容之上。
-        return over(content_c, shadow);
-    }
-    // 投影画在内容之下。
-    return over(shadow, content_c);
+    // 抖动要加在**预乘之后**：加在直通色上，透明处会留下 1/255 的彩点。
+    let a_out = alpha * a;
+    return vec4(dithered(rgb, px) * a_out, a_out);
 }

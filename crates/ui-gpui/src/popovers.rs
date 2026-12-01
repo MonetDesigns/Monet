@@ -254,6 +254,8 @@ pub(crate) enum Setting {
     /// `paint` is shared so the swatch follows edits made in hex/alpha or the colour picker.
     EffectColor {
         tab: u8,
+        /// 行首标签（`Color 1`…）。空串是不带标签的窄行。
+        label: SharedString,
         paint: Rc<RefCell<figcraft_color::Color>>,
         hex_ed: Entity<TextEdit>,
         op_ed: Entity<TextEdit>,
@@ -1107,6 +1109,11 @@ impl WindowState {
         self.kind
     }
 
+    /// 卡片宽度（pt）。根视图把第二层浮层摆在第一层的左边，需要知道它占多宽。
+    pub(crate) fn width(&self) -> f32 {
+        self.width
+    }
+
     /// 高度由设计稿**固定**、不随内容测量的窗口。它们不吃 `measured_h` 回写，否则
     /// 「body 高度 = height + 列表 flex_1 撑满」会每帧把卡片顶高 40pt（越滚越大）。
     fn fixed_height(&self) -> bool {
@@ -1933,6 +1940,7 @@ impl WindowState {
         name: SharedString,
         binding: crate::wgsl_material::WgslMaterialBinding,
         ids: Vec<figcraft_doc::NodeId>,
+        popups: crate::panels::PopupReqs,
     ) -> Self {
         let mut w = Self::base(WindowKind::EffectSettings, name.clone(), cmds.clone(), Open::Anchor(anchor));
         w.width = 248.0;
@@ -1965,7 +1973,29 @@ impl WindowState {
         if specs.is_empty() {
             settings.push(Setting::SubLabel { tab: 0, text: tr("This material has no parameters").into() });
         }
+        let mut color_pushed = false;
         for spec in &specs {
+            if spec.group == "color" {
+                // 颜色的四个通道合成**一行**通用色块：点色块开取色器、hex 与透明度在行内编辑。
+                // 以前这里把 r/g/b/a 摊成四条滑杆，等于绕过 `ColorField` 自己拼了一套输入。
+                if !color_pushed {
+                    color_pushed = true;
+                    // 触发标识按材质区分：以前是常量 `material-color`，换一份材质后取色器
+                    // 会以为自己还开着（或关不掉）。
+                    let trigger = format!("material-color-{}", crate::wgsl_material::effect_id(&binding.path));
+                    settings.push(material_color_row(
+                        cx,
+                        &specs,
+                        &shared,
+                        cmds.clone(),
+                        ids.clone(),
+                        popups.clone(),
+                        SharedString::from("Color 1"),
+                        SharedString::from(trigger),
+                    ));
+                }
+                continue;
+            }
             let value = binding.params.get(&spec.field).copied().unwrap_or(spec.default);
             let field = number_field_ranged(cx, 100.0, Some(value), "", spec.step, Slot::None, Some(spec.min), Some(spec.max));
             let live = shared.clone();
@@ -6943,14 +6973,21 @@ impl WindowState {
                         .into_any_element(),
                 )
             }
-            Setting::EffectColor { tab: st, paint, hex_ed, op_ed, picker_write, trigger, bind_field, bound, vars, popups } => {
+            Setting::EffectColor { tab: st, label, paint, hex_ed, op_ed, picker_write, trigger, bind_field, bound, vars, popups } => {
                 if *st != tab {
                     return None;
                 }
                 let color = *paint.borrow();
                 let hex = color.to_css_hex();
                 let opacity = (f64::from(color.a) * 100.0).round() as i64;
-                let width = if bind_field.is_some() { 196.0 } else { 214.0 };
+                // 有标签时控件不再吃满整行：标签占 76px，色块 + hex + 透明度挤在剩下的宽度里。
+                let width = if !label.is_empty() {
+                    128.0
+                } else if bind_field.is_some() {
+                    196.0
+                } else {
+                    214.0
+                };
                 let cf = crate::widgets::ColorField::new(
                     cx,
                     figcraft_color::Paint::solid(color),
@@ -7031,20 +7068,17 @@ impl WindowState {
                             );
                         })
                         .child(crate::widgets::variable_button());
-                    return Some(
-                        div()
-                            .w_full()
-                            .h(pt(28.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(pt(4.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(cf))
-                            .child(var)
-                            .into_any_element(),
-                    );
+                    let mut row = div().w_full().h(pt(28.0)).flex().flex_row().items_center().gap(pt(4.0));
+                    if !label.is_empty() {
+                        row = row.child(label_cell(label.clone(), &t));
+                    }
+                    return Some(row.child(div().flex_1().min_w(px(0.0)).child(cf)).child(var).into_any_element());
                 }
-                Some(div().w_full().h(pt(28.0)).flex().items_center().child(cf).into_any_element())
+                let mut row = div().w_full().h(pt(28.0)).flex().items_center().gap(pt(4.0));
+                if !label.is_empty() {
+                    row = row.child(label_cell(label.clone(), &t));
+                }
+                Some(row.child(div().flex_1().min_w(px(0.0)).child(cf)).into_any_element())
             }
             Setting::Slider { tab: st, label, value, min, max, step, suffix, on_change } => {
                 if *st != tab {
@@ -8745,6 +8779,7 @@ fn effect_color(
     let bound = bind_field.as_ref().and_then(|f| ctx.bound.get(f)).cloned().map(SharedString::from);
     Setting::EffectColor {
         tab: 0,
+        label: tr("Color").into(),
         paint: state,
         hex_ed,
         op_ed,
@@ -9741,5 +9776,101 @@ mod tests {
         let w = ring_bary(p, &tri);
         let (s2, v2) = ring_sv(w);
         assert!((s2 - s).abs() < 0.001 && (v2 - v).abs() < 0.001, "sv → 点 → sv 往返一致");
+    }
+}
+
+/// 材质的一个颜色参数（`@fx group <field> color` 的四个通道）画成**一行**通用色块：
+/// 点色块开取色器，hex 与透明度在行内编辑——和填充 / 效果用的是同一个 `ColorField`。
+/// 以前这里把 r/g/b/a 摊成四条滑杆，等于在材质面板里自己拼了一套颜色输入。
+/// 效果行左侧的标签格：76 px、9 pt、次级文字色。与 `Setting::Slider` 的 `type_row` 同一套
+/// 尺寸，材质面板的 `Color 1` 因此和别的行左对齐。
+fn label_cell(label: SharedString, t: &crate::theme::Tokens) -> gpui::AnyElement {
+    div()
+        .flex_none()
+        .w(pt(76.0))
+        .text_size(pt(9.0))
+        .text_color(rgba(t.text_secondary))
+        .child(label)
+        .into_any_element()
+}
+
+fn material_color_row(
+    cx: &mut App,
+    specs: &[figcraft_render::wgsl_effect::ParamSpec],
+    shared: &Rc<RefCell<crate::wgsl_material::WgslMaterialBinding>>,
+    cmds: Cmds,
+    ids: Vec<figcraft_doc::NodeId>,
+    popups: crate::panels::PopupReqs,
+    label: SharedString,
+    trigger: SharedString,
+) -> Setting {
+    let find = |suffix: &str| specs.iter().find(|p| p.group == "color" && p.field.ends_with(suffix));
+    let (Some(r), Some(g), Some(b), Some(a)) = (find("_r"), find("_g"), find("_b"), find("_a")) else {
+        return Setting::SubLabel { tab: 0, text: tr("Color").into() };
+    };
+    let read = |p: &figcraft_render::wgsl_effect::ParamSpec| -> f32 {
+        shared.borrow().params.get(&p.field).copied().unwrap_or(p.default) as f32
+    };
+    let color = figcraft_color::Color { r: read(r), g: read(g), b: read(b), a: read(a) };
+    let paint = Rc::new(RefCell::new(color));
+    let fields = [r.field.clone(), g.field.clone(), b.field.clone(), a.field.clone()];
+
+    let write: Rc<dyn Fn(figcraft_color::Color, &mut Window, &mut App)> = {
+        let shared = shared.clone();
+        let cmds = cmds.clone();
+        let ids = ids.clone();
+        let fields = fields.clone();
+        Rc::new(move |c, _w, _cx| {
+            let mut bnd = shared.borrow().clone();
+            bnd.params.insert(fields[0].clone(), f64::from(c.r));
+            bnd.params.insert(fields[1].clone(), f64::from(c.g));
+            bnd.params.insert(fields[2].clone(), f64::from(c.b));
+            bnd.params.insert(fields[3].clone(), f64::from(c.a));
+            *shared.borrow_mut() = bnd.clone();
+            cmds.push(Cmd { id: "node.set", params: Some(crate::wgsl_material::write_binding_params_for(&ids, Some(&bnd))) });
+        })
+    };
+
+    let hex_state = paint.clone();
+    let hex_write = write.clone();
+    let op_state = paint.clone();
+    let op_write = write.clone();
+    let (hex_ed, op_ed) = crate::widgets::ColorField::color_row_editors(
+        cx,
+        &color.to_css_hex(),
+        (f64::from(color.a) * 100.0).round() as i64,
+        move |text, window, cx| {
+            let Some(mut c) = figcraft_color::Color::from_hex_or_name(text) else { return };
+            c.a = hex_state.borrow().a;
+            hex_write(c, window, cx);
+        },
+        move |v, window, cx| {
+            let mut c = *op_state.borrow();
+            c.a = (v / 100.0).clamp(0.0, 1.0) as f32;
+            op_write(c, window, cx);
+        },
+    );
+    let picker_write = {
+        let write = write.clone();
+        let hex_ed = hex_ed.clone();
+        let op_ed = op_ed.clone();
+        Rc::new(move |c: figcraft_color::Color, w: &mut Window, cx: &mut App| {
+            hex_ed.update(cx, |te, _| te.set_value(&c.to_css_hex()));
+            op_ed.update(cx, |te, _| te.set_value(&format!("{}", (f64::from(c.a) * 100.0).round())));
+            write(c, w, cx);
+        })
+    };
+    Setting::EffectColor {
+        tab: 0,
+        label,
+        paint,
+        hex_ed,
+        op_ed,
+        picker_write,
+        trigger,
+        bind_field: None,
+        bound: None,
+        vars: Vec::new(),
+        popups,
     }
 }

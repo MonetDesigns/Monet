@@ -1,5 +1,10 @@
 //! Universal WGSL material runner for the GPUI canvas (`--features gpu` only).
 //!
+//! **冻结（2026-11-30）**：这份 runner 是**旧通道**（整页 overlay pass，按名字猜资源角色）。
+//! 六份 shipped 材质还挂在它上面，所以它还活着；但不再扩、不再修——新材质一律走 item 契约
+//! （`crates/gpu` 的 `MATERIAL_PREAMBLE` + `host.user0..user3`），六份迁完之后这份连同
+//! `wgsl_effect` / `wgsl_composite` / `shade_gpu` 一起删。
+//!
 //! This is the general host↔shader data-exchange contract. It does **not** know any particular
 //! shader: any `.wgsl` dropped in the material directory can use it, and adding more shaders needs
 //! zero host changes. The host promises a fixed set of resources; a shader opts into what it needs

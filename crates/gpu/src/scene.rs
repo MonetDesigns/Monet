@@ -500,6 +500,17 @@ pub struct MaterialNode {
     pub clip: Clip,
     /// Index into [`Scene::materials`].
     pub program: u32,
+    /// 这份材质自己的控件值，**按 `@fx param` 的声明顺序**、每四个装一个 `vec4`，材质在
+    /// `host.user0..user3` 里读。装的是界面上的原始值（滑杆读到的那个数），缩放（`v/100` 之类）
+    /// 由材质自己写——item 契约不猜任何材质的量纲。
+    pub user: [f32; 16],
+    /// 这个材质会画出自己的框外多少（文档 px，四边等量）。Figma 的顶点阶段就是这么做的：
+    /// `ROUNDED_RECTANGLE_BLUR` 把 quad 四边各外扩 `blurRadius` 才不会被框切掉。
+    /// host 只负责把 quad 撑开，撑多少由材质自己声明（`// @fx expand u.blur …`）。
+    pub expand: f32,
+    /// 节点自己的圆角半径，文档单位，顺序 `[tl, tr, br, bl]`。材质拿到的是**节点形状**，
+    /// 不只是外接框：背景模糊的覆盖、glass 的圆角边缘都不能再靠“矩形”猜。
+    pub corners: [f32; 4],
 }
 
 /// One material program a scene draws. `source` is the material's own WGSL; the host adds the
@@ -509,6 +520,12 @@ pub struct MaterialProgram {
     /// Stable identity, so the renderer compiles each file once (the path, today).
     pub key: String,
     pub source: String,
+    /// 源码里是否读了 `sceneMips`。只有这种材质才需要每帧建一条 backdrop mip 链；
+    /// 其余材质仍拿一张平的拷贝，不为一句话付整条链的代价。
+    pub wants_mips: bool,
+    /// 源码里是否读了 `contentMips`。这种材质读的是节点自己的内容层（Isolated），
+    /// host 会先把它渲进离屏 target，再把这张图的 mip 链绑到 binding 3。
+    pub wants_content: bool,
 }
 
 /// One thing to draw, in painter's order: an SDF shape, a tessellated path, a shadow, a layer blur,
@@ -527,6 +544,10 @@ pub enum Item {
     Group(GroupNode),
     Mask(MaskNode),
     Material(MaterialNode),
+    /// A material whose shader reads the node's **own** rendered content (its fill, children and
+    /// stroke) instead of the frame under it. The content is drawn into an offscreen layer first;
+    /// the material then samples that layer with a mip chain. This is the Isolated channel.
+    MaterialContent { material: MaterialNode, content: Box<GroupNode> },
 }
 
 impl Item {
@@ -556,6 +577,7 @@ impl Item {
             }
             Item::Mask(mask) => union_optional(items_bounds(&mask.content), items_bounds(&mask.mask)),
             Item::Material(material) => clipped(mapped_box(material.mat, material.size), material.clip),
+            Item::MaterialContent { material, .. } => clipped(mapped_box(material.mat, material.size), material.clip),
         }
     }
 }
@@ -653,6 +675,16 @@ fn shifted(item: &Item, dx: f32, dy: f32) -> Item {
             m.mat[5] -= dy;
             m.clip = clip(m.clip);
             Item::Material(m)
+        }
+        Item::MaterialContent { material, content } => {
+            let mut material = material.clone();
+            material.mat[4] -= dx;
+            material.mat[5] -= dy;
+            material.clip = clip(material.clip);
+            let mut content = content.clone();
+            content.bounds = [content.bounds[0] - dx, content.bounds[1] - dy, content.bounds[2], content.bounds[3]];
+            content.items = content.items.iter().map(|i| shifted(i, dx, dy)).collect();
+            Item::MaterialContent { material, content }
         }
     }
 }
@@ -770,6 +802,10 @@ pub struct ZKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintNode {
     pub z: ZKey,
+    /// The enclosing composite/mask pass, if any. The tree is still the authority; this is the
+    /// flattened back-pointer that lets cache and diagnostics walk provenance without re-searching
+    /// nested `children` vectors. Root nodes have `None`.
+    pub parent: Option<ZKey>,
     /// The document node that produced this draw/pass, when the front end recorded it. Hand-built
     /// test scenes may leave it `None`; `doc_scene` fills it so a pass can be traced back to the
     /// left-panel layer that owns it.
@@ -815,7 +851,7 @@ impl PaintTreeBuilder {
         ZKey { order, depth, child: u16::try_from(child).unwrap_or(u16::MAX) }
     }
 
-    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16) -> Vec<PaintNode> {
+    fn build(&mut self, items: &[Item], sources: &[Option<NodeId>], depth: u16, parent: Option<ZKey>) -> Vec<PaintNode> {
         items
             .iter()
             .enumerate()
@@ -825,15 +861,15 @@ impl PaintTreeBuilder {
                 let child_depth = depth.saturating_add(1);
                 match item {
                     Item::Group(group) => {
-                        let children = self.build(&group.items, &[], child_depth);
-                        PaintNode { z, source, kind: PaintKind::Composite(CompositePlan { opacity: group.opacity, blend: group.blend, children }) }
+                        let children = self.build(&group.items, &[], child_depth, Some(z));
+                        PaintNode { z, parent, source, kind: PaintKind::Composite(CompositePlan { opacity: group.opacity, blend: group.blend, children }) }
                     }
                     Item::Mask(mask) => {
-                        let content = self.build(&mask.content, &[], child_depth);
-                        let mask_items = self.build(&mask.mask, &[], child_depth);
-                        PaintNode { z, source, kind: PaintKind::Mask(MaskPlan { kind: mask.kind, aa: mask.aa, content, mask: mask_items }) }
+                        let content = self.build(&mask.content, &[], child_depth, Some(z));
+                        let mask_items = self.build(&mask.mask, &[], child_depth, Some(z));
+                        PaintNode { z, parent, source, kind: PaintKind::Mask(MaskPlan { kind: mask.kind, aa: mask.aa, content, mask: mask_items }) }
                     }
-                    draw => PaintNode { z, source, kind: PaintKind::Draw(draw.clone()) },
+                    draw => PaintNode { z, parent, source, kind: PaintKind::Draw(draw.clone()) },
                 }
             })
             .collect()
@@ -890,6 +926,7 @@ fn count_items(items: &[Item], pred: &dyn Fn(&Item) -> bool) -> usize {
         }
         match item {
             Item::Group(group) => count += count_items(&group.items, pred),
+            Item::MaterialContent { content, .. } => count += count_items(&content.items, pred),
             Item::Mask(mask) => {
                 count += count_items(&mask.content, pred);
                 count += count_items(&mask.mask, pred);
@@ -977,7 +1014,13 @@ impl Scene {
         if let Some(i) = self.materials.iter().position(|p| p.key == key) {
             return i as u32;
         }
-        self.materials.push(MaterialProgram { key, source: source.into() });
+        let source: String = source.into();
+        self.materials.push(MaterialProgram {
+            key,
+            wants_mips: source.contains("sceneMips"),
+            wants_content: source.contains("contentTex"),
+            source,
+        });
         (self.materials.len() - 1) as u32
     }
 
@@ -985,7 +1028,7 @@ impl Scene {
     /// sorting happens here.
     pub fn rebuild_paint_tree(&mut self) {
         let mut builder = PaintTreeBuilder::default();
-        self.root = builder.build(&self.items, &self.item_nodes, 0);
+        self.root = builder.build(&self.items, &self.item_nodes, 0, None);
     }
 
     /// A view of this scene cropped to `width` × `height` at `(x, y)` in device pixels, with that
@@ -1309,7 +1352,14 @@ impl Scene {
         self.push_item(Item::Material(material));
     }
 
-    /// The nodes this frame drew a material item for, in paint order.
+    /// A material over the node's **own content**: the content items are rendered into an
+    /// offscreen layer first, then the material samples that layer instead of the backdrop.
+    pub fn push_material_content(&mut self, material: MaterialNode, content: GroupNode) {
+        self.push_item(Item::MaterialContent { material, content: Box::new(content) });
+    }
+
+    /// The nodes this frame drew an **external** material item for, in paint order. A built-in
+    /// isolated layer blur is not reported here; it is not a node binding the front end serves.
     pub fn material_nodes(&self) -> Vec<NodeId> {
         self.items
             .iter()
@@ -1356,11 +1406,35 @@ impl Scene {
 
     /// How many layer blurs the frame carries.
     pub fn blur_count(&self) -> usize {
-        count_items(&self.items, &|item| matches!(item, Item::Blur(_) | Item::ProgressiveBlur(_)))
+        let old = count_items(&self.items, &|item| matches!(item, Item::Blur(_) | Item::ProgressiveBlur(_)));
+        // A migrated layer blur is an isolated material now; keep counting it as a blur so reports
+        // and tests that ask "how many layer blurs did this frame paint" do not go blind.
+        let materials = &self.materials;
+        old + count_items(&self.items, &|item| match item {
+            Item::MaterialContent { material, .. } => materials
+                .get(material.program as usize)
+                .is_some_and(|program| program.source.contains("@fx id layer_blur")),
+            _ => false,
+        })
     }
 
     pub fn progressive_blur_count(&self) -> usize {
         count_items(&self.items, &|item| matches!(item, Item::ProgressiveBlur(_)))
+    }
+
+    /// How far past its node an isolated content material can paint, in device pixels. A tile crop
+    /// must carry at least this much bleed or the content blur reads transparent beyond the crop.
+    pub fn material_content_reach(&self) -> f32 {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::MaterialContent { material, .. } => {
+                    let per_doc = (material.mat[0] * material.mat[0] + material.mat[1] * material.mat[1]).sqrt();
+                    Some(material.expand.max(0.0) * per_doc)
+                }
+                _ => None,
+            })
+            .fold(0.0, f32::max)
     }
 
     pub fn backdrop_count(&self) -> usize {
@@ -1401,6 +1475,7 @@ impl Scene {
         fn nested(items: &[Item]) -> bool {
             items.iter().any(|item| match item {
                 Item::Group(group) => any(&group.items) || nested(&group.items),
+                Item::MaterialContent { content, .. } => any(&content.items) || nested(&content.items),
                 Item::Mask(mask) => nested(&mask.content) || nested(&mask.mask),
                 _ => false,
             })
@@ -1450,6 +1525,7 @@ impl Scene {
                 }
                 match item {
                     Item::Group(group) => walk(&group.items, worst),
+                    Item::MaterialContent { content, .. } => walk(&content.items, worst),
                     Item::Mask(mask) => {
                         walk(&mask.content, worst);
                         walk(&mask.mask, worst);
@@ -1707,6 +1783,13 @@ mod tests {
         let PaintKind::Mask(mask_node) = &group_node.children[1].kind else { panic!("the group's second child is the mask") };
         assert_eq!(mask_node.kind, MaskKind::Alpha);
         assert_eq!(group_node.children[1].z.order, 3, "the mask sits inside the group, after its sibling draw");
+        assert_eq!(s.root[0].parent, None, "a root draw has no parent");
+        assert_eq!(s.root[1].parent, None, "the root group is not inside another pass");
+        assert_eq!(group_node.children[0].parent, Some(s.root[1].z), "a group child points at its composite pass");
+        assert_eq!(group_node.children[1].parent, Some(s.root[1].z), "the nested mask points at the same composite pass");
+        assert_eq!(mask_node.content[0].parent, Some(group_node.children[1].z), "mask content points at the mask pass");
+        assert_eq!(mask_node.mask[0].parent, Some(group_node.children[1].z), "mask coverage points at the mask pass");
+        assert_eq!(mask_node.content[0].z.depth, 2, "parent does not replace the explicit Z depth");
     }
 
     #[test]

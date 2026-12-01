@@ -325,6 +325,8 @@ enum Cmd {
     Mask(usize),
     /// External material `n` (index into the frame's material items).
     Material(usize),
+    /// External material `n` reading the isolated content layer `content` (a group plan).
+    MaterialContent { material: usize, content: usize },
 }
 
 /// One shadow to draw: its silhouette (one instance), the blur radius in device pixels, the tint and
@@ -716,6 +718,26 @@ impl CommandList {
                     cmds.push(Cmd::Material(self.materials.len()));
                     self.materials.push(material.clone());
                 }
+                Item::MaterialContent { material, content } => {
+                    if self.instances.len() > batch {
+                        cmds.push(Cmd::Shapes { first: batch as u32, count: (self.instances.len() - batch) as u32 });
+                    }
+                    let index = self.groups.len();
+                    self.groups.push(GroupPlan {
+                        cmds: Vec::new(),
+                        opacity: 1.0,
+                        blend: BlendMode::Normal,
+                        bounds: content.bounds,
+                    });
+                    let inner = self.build(&content.items);
+                    self.groups[index].cmds = inner;
+                    let material_index = self.materials.len();
+                    self.materials.push(material.clone());
+                    // The content's instances belong to the isolated layer only; the parent must
+                    // not batch them again into its own shape run.
+                    batch = self.instances.len();
+                    cmds.push(Cmd::MaterialContent { material: material_index, content: index });
+                }
                 Item::Shape(shape) => self.instances.push(GpuInstance::of(shape)),
                 Item::Mesh(mesh) => {
                     if self.instances.len() > batch {
@@ -999,6 +1021,42 @@ struct SeedPass {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind: wgpu::BindGroup,
+}
+
+/// The frame under a material, with a full mip chain.
+///
+/// A material's blur is expressed in device pixels (`log2(radius)`), exactly like Figma's backdrop
+/// shader, so the shader needs *mip levels*, not a single pre-blurred copy. Level 0 is the frame as
+/// it stands; each later level is the 2×2 box average of the one above. The material samples this
+/// with `textureSampleLevel`, so a 200 px blur costs one tap, not a 400-tap loop.
+struct MaterialMips {
+    _texture: wgpu::Texture,
+    /// Mip 0 alone: what `sceneTex` reads, so existing materials keep a flat copy.
+    flat: wgpu::TextureView,
+    /// The whole chain: what `sceneMips` reads.
+    all: wgpu::TextureView,
+    /// One view per level, used as the render target of its resample pass.
+    levels: Vec<wgpu::TextureView>,
+    /// One resample bind per level: level 0 reads the frame, level `i` reads `levels[i - 1]`.
+    binds: Vec<wgpu::BindGroup>,
+}
+
+/// What keeps a material draw's backdrop alive until submit: the blurred copy for materials that
+/// do not read mips, or the mip chain for those that do.
+enum MaterialKeep {
+    Chain(BackdropResources),
+    Mips(MaterialMips),
+    Content(ContentKeep),
+}
+
+/// The temporary textures and parameter buffers behind an isolated layer blur. The bind group keeps
+/// its own references, but the Rust-owned textures must outlive the submit too.
+struct ContentKeep {
+    _textures: Vec<wgpu::Texture>,
+    _buffers: Vec<wgpu::Buffer>,
+    _view: wgpu::TextureView,
+    /// When the blur ran on a halved chain, this keeps the chain (and its params) alive until submit.
+    _chain: Option<BackdropResources>,
 }
 
 /// How far below frame resolution a blur of `sigma` must run: the smallest power of two that brings
@@ -1721,9 +1779,9 @@ impl Renderer {
             bind_group_layouts: &[Some(&resample_layout)],
             immediate_size: 0,
         });
-        // External materials: the frame so far, a sampler, and the host block (the quad's four
-        // corners in device pixels + the frame size). Every material shares this one shape; what
-        // differs is only its fragment stage.
+        // External materials: the frame so far, a sampler, the host block (the quad's four corners
+        // in device pixels + the frame size), and the same frame with a mip chain. Every material
+        // shares this one shape; what differs is only its fragment stage.
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
@@ -1747,6 +1805,16 @@ impl Renderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -2767,12 +2835,165 @@ impl Renderer {
         }
     }
 
+    /// The frame under a material with a full mip chain: level 0 is a copy of `source`, each later
+    /// level is the 2×2 box average of the one above.
+    /// Run the CPU's separable tent over an isolated content layer: horizontal then vertical, the
+    /// same `blur.wgsl` the shadow path uses. Radius is already in device pixels.
+    fn blur_content(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView, width: u32, height: u32, radius: u32) -> Option<(wgpu::TextureView, ContentKeep)> {
+        use wgpu::TextureUsages as U;
+        // A radius past two full-resolution passes is expensive at large zoom (a 25600% field asks
+        // for a 15360 px radius, i.e. sixty cascaded passes). Blur a halved chain instead: the tent
+        // scales exactly with resolution, so `sigma / 2^k` on a `2^k`-smaller frame is the same
+        // operator. The material upsamples it with one bilinear tap.
+        if radius > 4 * MAX_BLUR_SIGMA as u32 {
+            if let Some(res) = self.backdrop_resources(width, height, radius as f32 * 0.5, source) {
+                self.encode_backdrop_chain(encoder, &res, "layer-blur chain");
+                let view = res.pong_view.clone();
+                let keep = ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: view.clone(), _chain: Some(res) };
+                return Some((view, keep));
+            }
+        }
+        let size = wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 };
+        let make = |label: &'static str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let ping = make("layer-blur-ping");
+        let pong = make("layer-blur-pong");
+        let ping_view = ping.create_view(&wgpu::TextureViewDescriptor::default());
+        let pong_view = pong.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut buffers = Vec::with_capacity(2);
+        // 半径超过一趟扫描的上限时，**不要钳**：把同一个核拆成 `passes` 趟级联，
+        // 每趟半径 `step = ceil(radius / passes) ≤ 256`。两个三角核卷起来仍是三角核，
+        // 支撑宽度相加，所以级联的总模糊量就是原半径，只是核更圆一点。
+        // （钳位的后果是：2048 px 的模糊只剩 256 px 软边、里面是清晰的——即「一块糊一块不糊」。）
+        let passes = radius.div_ceil(256).max(1);
+        let step = radius.div_ceil(passes);
+        let mut chain: Vec<(&wgpu::TextureView, &wgpu::TextureView)> = Vec::with_capacity(passes as usize * 2);
+        chain.push((source, &ping_view));
+        chain.push((&ping_view, &pong_view));
+        for _ in 1..passes {
+            chain.push((&pong_view, &ping_view));
+            chain.push((&ping_view, &pong_view));
+        }
+        for (i, (input, output)) in chain.into_iter().enumerate() {
+            let params = [step as i32, i32::from(i % 2 == 0), 0, 0];
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("layer-blur params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&params));
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("layer-blur"),
+                layout: &self.blur_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                    wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("layer-blur pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: output,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+            buffers.push(buffer);
+        }
+        let view = pong_view.clone();
+        Some((view, ContentKeep { _textures: vec![ping, pong], _buffers: buffers, _view: pong_view, _chain: None }))
+    }
+
+    fn material_mips(&self, width: u32, height: u32, source: &wgpu::TextureView) -> MaterialMips {
+        use wgpu::TextureUsages as U;
+        let side = width.max(height).max(1);
+        // `floor(log2(side)) + 1`: the deepest chain the texture can hold, ending at 1×1.
+        let count = 32 - side.leading_zeros();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material backdrop mips"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut levels = Vec::with_capacity(count as usize);
+        for level in 0..count {
+            levels.push(texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("material backdrop mip"),
+                format: None,
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                usage: None,
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+            }));
+        }
+        let mut binds = Vec::with_capacity(count as usize);
+        for i in 0..levels.len() {
+            let above = if i == 0 { source } else { &levels[i - 1] };
+            binds.push(self.resample_bind(above));
+        }
+        let flat = levels[0].clone();
+        let all = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        MaterialMips { _texture: texture, flat, all, levels, binds }
+    }
+
+    /// Record the mip chain: one resample pass per level, each reading the level above. The first
+    /// pass reads the frame; a pass never reads its own target, so the barrier between passes is
+    /// the only synchronization needed.
+    fn encode_material_mips(&self, encoder: &mut wgpu::CommandEncoder, res: &MaterialMips, label: &str) {
+        for (level, bind) in res.levels.iter().zip(&res.binds) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: level,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.resample_pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
     /// The WGSL a material file is compiled as: the host's half of the contract, then the file.
     ///
     /// The host owns the quad. The node's four corners arrive in device pixels with their uv, so a
     /// rotated or scaled node's material follows the node exactly, and a material cannot disagree
     /// with the shape it is attached to. `sceneTex` is the frame **under** the node: this item has
     /// not been drawn yet, so the node is not in its own backdrop and nothing has to be cut out.
+    /// `sceneMips` is the same frame with a full mip chain, for a blur whose kernel cannot fit the
+    /// scan; it costs nothing unless the material's source names it.
     ///
     /// A material supplies only its fragment stage:
     /// `@fragment fn entry(uv: vec2<f32>, px: vec2<f32>) -> @location(0) vec4<f32>` — either
@@ -2785,11 +3006,18 @@ struct HostBlock {
     c2: vec4<f32>,      // bottom-right
     c3: vec4<f32>,      // bottom-left
     params: vec4<f32>,  // xy = node size in device px, zw = 1 / frame size
+    user0: vec4<f32>,   // the material's own controls, in `@fx param` declaration order
+    user1: vec4<f32>,
+    user2: vec4<f32>,
+    user3: vec4<f32>,
+    metrics: vec4<f32>, // x = device px per document unit, y = its reciprocal, zw = 0
+    corners: vec4<f32>, // the node's own radii [tl, tr, br, bl] in document units
 };
 
 @group(0) @binding(0) var sceneTex: texture_2d<f32>;
 @group(0) @binding(1) var sceneSamp: sampler;
 @group(0) @binding(2) var<uniform> host: HostBlock;
+@group(0) @binding(3) var sceneMips: texture_2d<f32>;
 
 struct HostOut {
     @builtin(position) position: vec4<f32>,
@@ -2834,11 +3062,18 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             return Ok(pipeline.clone());
         }
 
-        let composed = format!("{}{}", Self::MATERIAL_PREAMBLE, program.source);
+        // Binding 3 is either the backdrop's mip chain or the isolated content's chain. Both are
+        // the same texture shape; only the name the shader reads differs.
+        let preamble = if program.wants_content {
+            Self::MATERIAL_PREAMBLE.replace("var sceneMips", "var contentTex")
+        } else {
+            Self::MATERIAL_PREAMBLE.to_string()
+        };
+        let composed = format!("{preamble}{}", program.source);
         let manifest = crate::manifest::reflect(&composed).map_err(|err| err.to_string())?;
-        if let Some(extra) = manifest.bindings.iter().find(|b| b.group != 0 || b.binding > 2) {
+        if let Some(extra) = manifest.bindings.iter().find(|b| b.group != 0 || b.binding > 3) {
             return Err(format!(
-                "declares its own binding `{}` (@group({}) @binding({})); this build only provides sceneTex, sceneSamp and host",
+                "declares its own binding `{}` (@group({}) @binding({})); this build only provides sceneTex, sceneSamp, host and sceneMips (or contentTex for isolated materials)",
                 extra.name, extra.group, extra.binding
             ));
         }
@@ -2877,23 +3112,36 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
     }
 
     /// The host block and bind group for one material draw: the node's four corners in device
-    /// pixels (with their uv), the node's size and the frame's reciprocal size.
-    fn material_bind(&self, width: u32, height: u32, plan: &MaterialNode, backdrop: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
+    /// pixels (with their uv), the node's size, the frame's reciprocal size and the node's own
+    /// corner radii. `flat` is the frame under the node; `mips` is the same frame with a full mip
+    /// chain (the same view twice when the material never asked for it).
+    fn material_bind(&self, width: u32, height: u32, plan: &MaterialNode, flat: &wgpu::TextureView, mips: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
         let [a, b, c, d, tx, ty] = plan.mat;
         let (sw, sh) = (plan.size[0], plan.size[1]);
         let corner = |x: f32, y: f32| [a * x + c * y + tx, b * x + d * y + ty];
-        let (tl, tr) = (corner(0.0, 0.0), corner(sw, 0.0));
-        let (br, bl) = (corner(sw, sh), corner(0.0, sh));
-        // The box's size as it lands on screen: `size` is in the matrix's local units, so each axis
-        // scales with the length of its column. A material measures its own features against this,
-        // not against a document-space box that means nothing at 256×.
         let (dw, dh) = (sw * (a * a + b * b).sqrt(), sh * (c * c + d * d).sqrt());
-        let values: [f32; 20] = [
+        // 文档单位 ↔ 设备像素：`size` 是矩阵的局部单位（= 文档单位），`dw/dh` 是它在屏幕上
+        // 落成的设备像素。材质（噪声、网格、阴影核）按文档尺寸谈“一个单元多大”，不按屏幕。
+        let per_doc = if sw > 1e-6 { dw / sw } else { 1.0 };
+        // 材质会画出框外多少：Figma 在顶点阶段按 `blurRadius` 外扩 quad，这里同理——`expand`
+        // 是文档 px，换成设备像素后沿两条本地轴各撑开一圈，`c0..c3` 就是外扩后的四角。
+        // `expand` 是文档 px，`corner()` 吃的也是文档单位（矩阵自带缩放）；这里再乘一次 `per_doc`
+        // 会让外扩量随缩放一起放大，影子就随缩放往左上跑。
+        let e = plan.expand.max(0.0);
+        let (tl, tr) = (corner(-e, -e), corner(sw + e, -e));
+        let (br, bl) = (corner(sw + e, sh + e), corner(-e, sh + e));
+        let values: [f32; 44] = [
             tl[0], tl[1], 0.0, 0.0, //
             tr[0], tr[1], 1.0, 0.0, //
             br[0], br[1], 1.0, 1.0, //
             bl[0], bl[1], 0.0, 1.0, //
             dw, dh, 1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32,
+            plan.user[0], plan.user[1], plan.user[2], plan.user[3],
+            plan.user[4], plan.user[5], plan.user[6], plan.user[7],
+            plan.user[8], plan.user[9], plan.user[10], plan.user[11],
+            plan.user[12], plan.user[13], plan.user[14], plan.user[15],
+            per_doc, 1.0 / per_doc.max(1e-6), plan.expand.max(0.0), 0.0,
+            plan.corners[0], plan.corners[1], plan.corners[2], plan.corners[3],
         ];
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material host"),
@@ -2906,9 +3154,10 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             label: Some("material"),
             layout: &self.material_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(backdrop) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(flat) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(mips) },
             ],
         });
         (buffer, bind)
@@ -3200,7 +3449,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                 }
                 // A material inside a group layer would read a layer that has no document behind
                 // it; the scene builder refuses that shape, and a hand-built scene gets nothing.
-                Cmd::Glass(_) | Cmd::Material(_) => {}
+                Cmd::Glass(_) | Cmd::Material(_) | Cmd::MaterialContent { .. } => {}
                 Cmd::Mesh { first, count } => {
                     let (Some((vb, _)), Some((ib, _))) = (self.mesh_verts.as_ref(), self.mesh_indices.as_ref()) else {
                         continue;
@@ -3324,11 +3573,49 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         self.render_document_tiled(doc, id, viewport, self.max_side)
     }
 
+    /// [`render_document`](Self::render_document) with the front end's item-contract materials.
+    /// Materials draw where their node sits, exactly like a canvas frame; a material the scene
+    /// cannot serve makes `build_subtree_with` mark the scene unsupported, so the caller keeps the
+    /// CPU path instead of getting a half-drawn export.
+    pub fn render_document_with_materials(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        viewport: &Viewport,
+        materials: &doc_scene::Materials,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_document_tiled_with_materials(doc, id, viewport, self.max_side, materials)
+    }
+
     /// Draw `doc` at `viewport`, splitting it into tiles no larger than `max_side`. Frames whose
     /// effects read across tile bounds are refused so the CPU keeps them: tiling a blurred or
     /// grained frame would leave seams or shifted patterns.
     pub fn render_document_tiled(&mut self, doc: &Document, id: NodeId, viewport: &Viewport, max_side: u32) -> Result<Vec<u8>, RenderError> {
         self.render_document_tiled_with(doc, id, viewport, max_side, ExportControl::default())
+    }
+
+    /// [`render_document_tiled`](Self::render_document_tiled) with materials.
+    pub fn render_document_tiled_with_materials(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        viewport: &Viewport,
+        max_side: u32,
+        materials: &doc_scene::Materials,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_roots_tiled_impl(doc, &[id], viewport, max_side, ExportControl::default(), Some(materials))
+    }
+
+    /// Draw several root subtrees (a selection, bottom to top) into one frame, with the front end's
+    /// item-contract materials. Used by a raster export of a multi-layer selection.
+    pub fn render_selection_with_materials(
+        &mut self,
+        doc: &Document,
+        ids: &[NodeId],
+        viewport: &Viewport,
+        materials: &doc_scene::Materials,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_roots_tiled_impl(doc, ids, viewport, self.max_side, ExportControl::default(), Some(materials))
     }
 
     /// [`render_document_tiled`](Self::render_document_tiled) with a cancel token and progress
@@ -3340,8 +3627,23 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         id: NodeId,
         viewport: &Viewport,
         max_side: u32,
-        mut control: ExportControl<'_>,
+        control: ExportControl<'_>,
     ) -> Result<Vec<u8>, RenderError> {
+        self.render_roots_tiled_impl(doc, &[id], viewport, max_side, control, None)
+    }
+
+    fn render_roots_tiled_impl(
+        &mut self,
+        doc: &Document,
+        ids: &[NodeId],
+        viewport: &Viewport,
+        max_side: u32,
+        mut control: ExportControl<'_>,
+        materials: Option<&doc_scene::Materials>,
+    ) -> Result<Vec<u8>, RenderError> {
+        if ids.is_empty() {
+            return Err(RenderError::Size("the frame has no roots".into()));
+        }
         let (w, h) = (viewport.width, viewport.height);
         if w == 0 || h == 0 {
             return Err(RenderError::Size("the frame has no drawable size".into()));
@@ -3372,7 +3674,20 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             return Err(err);
         }
 
-        let full = doc_scene::build_subtree(doc, id, viewport);
+        let build = |view: &Viewport| {
+            if let [id] = ids {
+                match materials {
+                    Some(materials) => doc_scene::build_subtree_with(doc, *id, view, materials),
+                    None => doc_scene::build_subtree(doc, *id, view),
+                }
+            } else {
+                match materials {
+                    Some(materials) => doc_scene::build_selection_with(doc, ids, view, materials),
+                    None => doc_scene::build_selection(doc, ids, view),
+                }
+            }
+        };
+        let full = build(viewport);
         if !full.is_supported() {
             return Err(RenderError::Unsupported(full.unsupported_features().to_vec()));
         }
@@ -3403,7 +3718,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     width: tw,
                     height: th,
                 };
-                let scene = doc_scene::build_subtree(doc, id, &tile);
+                let scene = build(&tile);
                 if !scene.is_supported() {
                     return Err(RenderError::Unsupported(scene.unsupported_features().to_vec()));
                 }
@@ -4059,7 +4374,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             let mut bound_mesh = false;
             let mut backdrops: Vec<BackdropResources> = Vec::new();
             let mut glass_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
-            let mut material_binds: Vec<(BackdropResources, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
+            let mut material_binds: Vec<(MaterialKeep, wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
             for cmd in &cmds {
                 if let Cmd::Glass(index) = *cmd {
                     let plan = glasses.get(index).cloned();
@@ -4094,6 +4409,66 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     bound_mesh = false;
                     continue;
                 }
+                if let Cmd::MaterialContent { material, content } = *cmd {
+                    let Some(plan) = materials.get(material) else {
+                        continue;
+                    };
+                    let Some(pipeline) = material_pipelines.get(plan.program as usize).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let Some(content_target) = group_resources.get(content).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    // This material reads the node's own rendered content, not the frame under it.
+                    // The content layer was drawn before the frame pass; run the CPU's separable
+                    // tent over it (radius = document blur × device pixels per document unit) before
+                    // the material samples it.
+                    let per_doc = (plan.mat[0] * plan.mat[0] + plan.mat[1] * plan.mat[1]).sqrt();
+                    // `u.blur` is the document blur radius; the CPU's sigma is radius / 2 and the
+                    // tent pass takes `2 sigma`, so the pass radius is the radius in device pixels.
+                    // 这里**不能**用 `tent_radius`（它把半径钳在 256）：大缩放下半径上千像素，
+                    // 钳住就变成「一块糊、一块清晰」。交给 `blur_content` 按 256 一趟拆级联。
+                    let radius = (plan.user[0] * per_doc).max(0.0).round() as u32;
+                    let content_view = content_target._target.view.clone();
+                    drop(pass);
+                    let (view, keep) = if radius == 0 {
+                        (content_view.clone(), ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: content_view, _chain: None })
+                    } else if let Some((view, keep)) = self.blur_content(&mut encoder, &content_view, w, h, radius) {
+                        (view.clone(), keep)
+                    } else {
+                        (content_view.clone(), ContentKeep { _textures: Vec::new(), _buffers: Vec::new(), _view: content_view, _chain: None })
+                    };
+                    let (uniform, draw) = self.material_bind(w, h, plan, &view, &view);
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("frame (material content)"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.msaa_view,
+                            depth_slice: None,
+                            resolve_target: Some(&target.view),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &draw, &[]);
+                    if !plan.clip.is_none() {
+                        let [x, y, cw, ch] = plan.clip.0;
+                        let (x, y) = (x.max(0.0).round() as u32, y.max(0.0).round() as u32);
+                        let cw = (cw.round().max(0.0) as u32).min(w.saturating_sub(x));
+                        let ch = (ch.round().max(0.0) as u32).min(h.saturating_sub(y));
+                        if cw > 0 && ch > 0 {
+                            pass.set_scissor_rect(x, y, cw, ch);
+                        }
+                    }
+                    pass.draw(0..6, 0..1);
+                    material_binds.push((MaterialKeep::Content(keep), uniform, draw));
+                    bound_shapes = false;
+                    bound_mesh = false;
+                    continue;
+                }
                 if let Cmd::Material(index) = *cmd {
                     let Some(plan) = materials.get(index) else {
                         continue;
@@ -4105,12 +4480,30 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     // drawn right now. That is what makes the whole "cut a hole and composite it
                     // back" step unnecessary — the backdrop a material reads is the one it should
                     // read, and text or a shadow under this node was never removed.
-                    let Some(res) = self.backdrop_resources(w, h, 0.0, &target.view) else {
-                        continue;
+                    //
+                    // A material that names `sceneMips` gets the frame with a full mip chain, so a
+                    // wide blur is one `textureSampleLevel`, not a tap loop. Everything else keeps
+                    // the flat copy it has always read and pays nothing for the chain.
+                    let wants_mips = scene.materials.get(plan.program as usize).map_or(false, |program| program.wants_mips);
+                    let keep = if wants_mips {
+                        let res = self.material_mips(w, h, &target.view);
+                        drop(pass);
+                        self.encode_material_mips(&mut encoder, &res, "material backdrop mips");
+                        MaterialKeep::Mips(res)
+                    } else {
+                        let Some(res) = self.backdrop_resources(w, h, 0.0, &target.view) else {
+                            continue;
+                        };
+                        drop(pass);
+                        self.encode_backdrop_chain(&mut encoder, &res, "material backdrop");
+                        MaterialKeep::Chain(res)
                     };
-                    drop(pass);
-                    self.encode_backdrop_chain(&mut encoder, &res, "material backdrop");
-                    let (uniform, draw) = self.material_bind(w, h, plan, &res.pong_view);
+                    let (flat, mips) = match &keep {
+                        MaterialKeep::Chain(res) => (&res.pong_view, &res.pong_view),
+                        MaterialKeep::Mips(res) => (&res.flat, &res.all),
+                        MaterialKeep::Content(_) => unreachable!("the content material has its own branch"),
+                    };
+                    let (uniform, draw) = self.material_bind(w, h, plan, flat, mips);
                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("frame (material)"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4142,7 +4535,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     }
                     pass.draw(0..6, 0..1);
                     pass.set_scissor_rect(0, 0, w, h);
-                    material_binds.push((res, uniform, draw));
+                    material_binds.push((keep, uniform, draw));
                     bound_shapes = false;
                     bound_mesh = false;
                     continue;
@@ -4194,7 +4587,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                         pass.draw(0..6, first..first + count);
                     }
                     // Handled above, because it splits the pass.
-                    Cmd::Glass(_) | Cmd::Material(_) => {}
+                    Cmd::Glass(_) | Cmd::Material(_) | Cmd::MaterialContent { .. } => {}
                     Cmd::Mesh { first, count } => {
                         let (Some(vb), Some(ib)) = (mesh_verts.as_ref(), mesh_indices.as_ref()) else {
                             continue;
@@ -4451,6 +4844,38 @@ pub fn render_document_if_gpu(doc: &Document, id: NodeId, viewport: &Viewport) -
     let global = global()?;
     let mut renderer = global.lock().ok()?;
     renderer.render_document(doc, id, viewport).ok()
+}
+
+/// [`render_document_if_gpu`] with the item-contract materials the front end loaded. This is the
+/// export path's way into the same scene the canvas uses: no second material runtime, no
+/// whole-page runner.
+pub fn render_document_if_gpu_with_materials(
+    doc: &Document,
+    id: NodeId,
+    viewport: &Viewport,
+    materials: &doc_scene::Materials,
+) -> Option<Vec<u8>> {
+    if !crate::prefs::effective().is_gpu() {
+        return None;
+    }
+    let global = global()?;
+    let mut renderer = global.lock().ok()?;
+    renderer.render_document_with_materials(doc, id, viewport, materials).ok()
+}
+
+/// [`render_document_if_gpu_with_materials`] for a multi-layer selection.
+pub fn render_selection_if_gpu_with_materials(
+    doc: &Document,
+    ids: &[NodeId],
+    viewport: &Viewport,
+    materials: &doc_scene::Materials,
+) -> Option<Vec<u8>> {
+    if !crate::prefs::effective().is_gpu() {
+        return None;
+    }
+    let global = global()?;
+    let mut renderer = global.lock().ok()?;
+    renderer.render_selection_with_materials(doc, ids, viewport, materials).ok()
 }
 
 /// A document-space matrix as the affine helper `scene` expects, for callers that build scenes.

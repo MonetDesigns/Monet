@@ -35,6 +35,10 @@ use crate::scene::{
 /// The deepest subtree walked; a document that nests deeper is a broken file and a fallback.
 const MAX_DEPTH: usize = 256;
 
+/// The layer-blur item material. It reads the node's own isolated content (`contentMips`), not the
+/// frame under it, so the doc scene can build that content as a bounded layer and hand it over.
+const LAYER_BLUR_ITEM: &str = include_str!("../../../assets/wgsl/layer_blur_item.wgsl");
+
 /// The nodes this build should draw as external materials, with the WGSL already loaded.
 ///
 /// The document itself only stores "this node has a material, here is its file and its parameter
@@ -44,7 +48,7 @@ const MAX_DEPTH: usize = 256;
 /// channels cannot both paint it.
 #[derive(Clone, Debug, Default)]
 pub struct Materials {
-    entries: Vec<(NodeId, String, String)>,
+    entries: Vec<(NodeId, String, String, [f32; 16])>,
 }
 
 impl Materials {
@@ -54,7 +58,12 @@ impl Materials {
 
     /// `key` identifies the compiled program (the file path); `source` is what is on disk now.
     pub fn add(&mut self, node: NodeId, key: impl Into<String>, source: impl Into<String>) {
-        self.entries.push((node, key.into(), source.into()));
+        self.add_with_user(node, key, source, [0.0; 16]);
+    }
+
+    /// Same, plus the node's control values (see [`MaterialNode::user`] for the packing rule).
+    pub fn add_with_user(&mut self, node: NodeId, key: impl Into<String>, source: impl Into<String>, user: [f32; 16]) {
+        self.entries.push((node, key.into(), source.into(), user));
     }
 
     pub fn len(&self) -> usize {
@@ -67,11 +76,11 @@ impl Materials {
 
     /// Whether `node` is one of the nodes this build was told to draw as an item.
     pub fn has(&self, node: NodeId) -> bool {
-        self.entries.iter().any(|(id, _, _)| *id == node)
+        self.entries.iter().any(|(id, _, _, _)| *id == node)
     }
 
-    fn get(&self, node: NodeId) -> Option<(&str, &str)> {
-        self.entries.iter().find(|(id, _, _)| *id == node).map(|(_, key, source)| (key.as_str(), source.as_str()))
+    fn get(&self, node: NodeId) -> Option<(&str, &str, [f32; 16])> {
+        self.entries.iter().find(|(id, _, _, _)| *id == node).map(|(_, key, source, user)| (key.as_str(), source.as_str(), *user))
     }
 }
 
@@ -120,6 +129,32 @@ pub fn build_subtree_with(doc: &Document, id: NodeId, view: &Viewport, materials
         (c[0] * c[0] + c[1] * c[1]).sqrt()
     };
     walk(doc, id, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0, false, materials);
+    scene.merge_adjacent_plain_rectangles();
+    scene
+}
+
+/// Build several root subtrees in the order given (bottom to top), transparent where nothing
+/// paints — a raster export of a selection. Each root draws at its page position; the caller's
+/// viewport crops the result exactly like the CPU `render_area`.
+pub fn build_selection(doc: &Document, ids: &[NodeId], view: &Viewport) -> Scene {
+    build_selection_with(doc, ids, view, &Materials::default())
+}
+
+/// [`build_selection`] with item materials. A material nested inside an isolated group is refused:
+/// the group's own target is transparent where the material would read its backdrop.
+pub fn build_selection_with(doc: &Document, ids: &[NodeId], view: &Viewport, materials: &Materials) -> Scene {
+    let mut scene = Scene::new(view.width, view.height);
+    let view_xf = view.affine();
+    let scale = {
+        let c = view_xf.as_coeffs();
+        (c[0] * c[0] + c[1] * c[1]).sqrt()
+    };
+    for id in ids {
+        walk(doc, *id, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0, false, materials);
+    }
+    if items_material_in_group(&scene.items) {
+        scene.unsupported("material-group", "a material is nested inside an isolated group layer");
+    }
     scene.merge_adjacent_plain_rectangles();
     scene
 }
@@ -361,7 +396,10 @@ fn items_contain_mask(items: &[crate::scene::Item]) -> bool {
 /// the document, so the frame has to go to the CPU rather than draw a material that reads nothing.
 fn items_material_in_group(items: &[crate::scene::Item]) -> bool {
     items.iter().any(|item| match item {
-        crate::scene::Item::Group(group) => items_material_in_group(&group.items) || group.items.iter().any(|i| matches!(i, crate::scene::Item::Material(_))),
+        crate::scene::Item::Group(group) => {
+            items_material_in_group(&group.items)
+                || group.items.iter().any(|i| matches!(i, crate::scene::Item::Material(_) | crate::scene::Item::MaterialContent { .. }))
+        }
         crate::scene::Item::Mask(mask) => items_material_in_group(&mask.content) || items_material_in_group(&mask.mask),
         _ => false,
     })
@@ -553,6 +591,96 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     // and the shadow is part of that frame. Only a node whose silhouette is exactly its SDF box
     // can cast one in GPU.
     let shape = if sized { sdf_shape(n, &m, w, h) } else { None };
+    // An external glass material is the node's own surface. Unlike the built-in `Glass` effect
+    // (which is a tint/backdrop pair with its fill drawn over it), a bound `glass_item.wgsl`
+    // must see the node's fill in `sceneTex`: otherwise a pane with an opaque fill samples only
+    // the transparent page under it and disappears. Keep the built-in `glass()` pass off for the
+    // external material, but paint the material **after** the fill.
+    let bound = materials.get(id);
+    let material_is_glass = bound.map(|(_, source, _)| source.contains("@fx id glass")).unwrap_or(false);
+    // A layer blur is the Isolated channel: the material reads the node's own rendered content
+    // (fill + children + stroke) instead of the frame underneath. A bound `layer_blur.wgsl` asks
+    // for it too; a document `LayerBlur` effect gets the built-in item source.
+    let material_is_layer_blur = (bound.map(|(_, source, _)| source.contains("@fx id layer_blur")).unwrap_or(false) || (bound.is_none() && !layer_blurs.is_empty()))
+        && layer_blurs.first().is_none_or(|b| !b.sanitized().is_progressive());
+    let spec = if let Some((key, source, user)) = bound {
+        Some((key, source, user))
+    } else if material_is_layer_blur {
+        let radius = layer_blurs.first().map(|b| b.radius).unwrap_or(0.0);
+        let mut user = [0.0; 16];
+        user[0] = radius as f32;
+        Some(("builtin/layer_blur", LAYER_BLUR_ITEM, user))
+    } else {
+        None
+    };
+    let mut material_node = if let Some((key, source, user)) = spec {
+        // Things the item cannot honour yet. Each is a real difference from the CPU, so the frame
+        // asks for the CPU instead of drawing a version that is quietly wrong.
+        let reason = if !sized {
+            Some("has no box".to_string())
+        } else if container && !material_is_glass && !material_is_layer_blur {
+            Some("is a container".to_string())
+        } else if leaf_layer {
+            Some("is faded by its own opacity".to_string())
+        } else if inner.has_radii() && !material_is_glass && !material_is_layer_blur {
+            // A plain rectangle clip is a scissor on the item's own quad; rounded corners are not,
+            // and a softly-rounded edge is worse than asking for the CPU. Glass is the exception:
+            // its own analytic SDF is the rounded shape, and the old `Item::Glass` ignored a
+            // rounded clip for the same reason.
+            Some("is clipped by a rounded frame".to_string())
+        } else if material_is_layer_blur && (!drop_shadows.is_empty() || !inner_shadows.is_empty() || !noises.is_empty() || !textures.is_empty() || !backdrops.is_empty() || !glasses.is_empty()) {
+            // The first Isolated cut renders fill + children + stroke. A shadow/noise/texture or a
+            // second backdrop inside the blurred layer is another content pass this cut cannot
+            // compose, so keep the old path instead of silently dropping it.
+            Some("carries an effect the isolated content layer cannot include".to_string())
+        } else {
+            None
+        };
+        match reason {
+            Some(why) => {
+                scene.unsupported("material", format!("`{}` {why}", n.name));
+                None
+            }
+            None => {
+                let program = scene.material(key.to_string(), source.to_string());
+                // 文本的 `width/height` 是**排版容器**（frame 给的那个框），不是文本自己占的盒。
+                // 材质画的是这个节点，所以按排版结果取盒，并把排版基线的位移并进矩阵。
+                let (mw, mh, mm) = material_box(n, m);
+                let expand = if material_is_layer_blur {
+                    let radius = layer_blurs.first().map(|b| b.radius).unwrap_or(user[0] as f64);
+                    (radius * 1.5) as f32
+                } else {
+                    material_expand(source, &user)
+                };
+                Some(crate::scene::MaterialNode {
+                    mat: crate::scene::matrix(mm),
+                    size: [mw as f32, mh as f32],
+                    clip: inner,
+                    program,
+                    user,
+                    expand,
+                    corners: n.corners.radii.map(|r| r as f32),
+                })
+            }
+        }
+    } else {
+        None
+    };
+    // A layer-blur material replaces the node's whole layer: paint its fill + children + stroke into
+    // an isolated content layer and let the material sample that, instead of drawing the same
+    // content sharp into the frame. If the content cannot be built, fall through to the old
+    // fill-only `Item::Blur` (or the explicit unsupported reason above).
+    let mut content_painted = false;
+    if material_is_layer_blur {
+        if let Some(material) = material_node.take() {
+            if let Some(content) = build_layer_content(doc, n, shape, m, view_xf, scale, inner, node_opacity, depth, materials, scene.width, scene.height) {
+                scene.push_material_content(material, content);
+                content_painted = true;
+            } else {
+                scene.unsupported("material", format!("`{}` has a layer-blur content layer this build cannot isolate", n.name));
+            }
+        }
+    }
     // A boolean's rendered layer is its folded path, which the shadow pass cannot instance as an
     // SDF. Its box silhouette is the cheap stand-in (the CPU folds the path; a boolean shadow is
     // close to its bounds for the soft radii used by cards); drops from true path content still
@@ -560,8 +688,10 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     let shadow_shape = shape.or_else(|| matches!(n.kind, NodeKind::BooleanOp { .. }).then_some(ShapeKind::RoundedRect { radii: [0.0; 4] }));
     emit_shadow_layer(n, &drop_shadows, shadow_shape, m, w, h, scale, clip, false, scene.width, scene.height, scene);
     backdrop(n, &backdrops, &layer_blurs, shape, clip, m, w, h, scale, scene);
-    glass(n, &glasses, shape, clip, m, w, h, scale, scene);
-    let blurred = layer_blur(n, &layer_blurs, shape, clip, m, w, h, scale, scene.width, scene.height, scene);
+    if !material_is_glass {
+        glass(n, &glasses, shape, clip, m, w, h, scale, scene);
+    }
+    let blurred = if content_painted { false } else { layer_blur(n, &layer_blurs, shape, clip, m, w, h, scale, scene.width, scene.height, scene) };
 
     // A texture replaces the layer's pixels with whole-pixel-scattered copies of the fill. Only a
     // one-fill SDF box is accepted, so its layer content is exactly that fill; the normal fill is
@@ -573,10 +703,16 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
     };
     let textured = texture_node.is_some();
 
+    // The built-in `Glass` effect reads the frame below the pane, not the pane's own fill. An
+    // external glass material is handled below, after the fill, so it can see the fill it shades.
+
     // Fills: the SDF when the box is one of its primitives, the CPU's own outline tessellated
     // otherwise (vectors, booleans, lines, and boxes the SDF cannot express exactly). Text paints
     // glyph outlines instead of its box. A blurred layer already paints the fill, so it replaces it.
-    if sized && !blurred && !textured {
+    // 玻璃的填充不再是"跳过"：它是**染色层**，画在玻璃之上（用户 2026-11-30 定的语义）。
+    // 之前这里排除了 `material_is_glass`，于是填充被整块丢掉，玻璃只剩 backdrop 采样，
+    // 看上去就是一张没有颜色、没有锐边的奶白卡片。
+    if sized && !blurred && !textured && !content_painted {
         if let NodeKind::Text(_) = n.kind {
             emit_text(n, m, clip, node_opacity, scene);
         } else if let Some(shape) = shape {
@@ -603,48 +739,30 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
         scene.unsupported("effect", format!("`{}` carries a texture effect this build cannot draw", n.name));
     }
 
-    // An external material is the node's own surface: it paints over the fills it is applied to and
-    // under the inner shadow, the children and the stroke. It reads the frame as it stands, so the
-    // node's own pixels are already under it — the material replaces them by painting on top, and
-    // nothing below or behind the node was ever removed.
-    if let Some((key, source)) = materials.get(id) {
-        // Things the item cannot honour yet. Each is a real difference from the CPU, so the frame
-        // asks for the CPU instead of drawing a version that is quietly wrong.
-        let reason = if !sized {
-            Some("has no box".to_string())
-        } else if container {
-            Some("is a container".to_string())
-        } else if leaf_layer {
-            Some("is faded by its own opacity".to_string())
-        } else if inner.has_radii() {
-            // A plain rectangle clip is a scissor on the item's own quad; rounded corners are not,
-            // and a softly-rounded edge is worse than asking for the CPU.
-            Some("is clipped by a rounded frame".to_string())
-        } else {
-            None
-        };
-        match reason {
-            Some(why) => scene.unsupported("material", format!("`{}` {why}", n.name)),
-            None => {
-                let program = scene.material(key.to_string(), source.to_string());
-                scene.push_material(crate::scene::MaterialNode { mat: crate::scene::matrix(m), size: [w as f32, h as f32], clip: inner, program });
-            }
+    // Every material paints over the node's fill and under the inner shadow, the children and
+    // the stroke. For an external glass this is what keeps the pane's own colour in its backdrop;
+    // the built-in glass branch above is the one that must read the frame before the fill.
+    if !content_painted {
+        if let Some(node) = material_node {
+            scene.push_material(node);
         }
     }
 
     // Inner shadows paint over the fills, under the children and the stroke, like the CPU.
-    emit_shadow_layer(n, &inner_shadows, shape, m, w, h, scale, clip, true, scene.width, scene.height, scene);
+    if !content_painted {
+        emit_shadow_layer(n, &inner_shadows, shape, m, w, h, scale, clip, true, scene.width, scene.height, scene);
+    }
 
     // Boolean children are operands, not layers: the CPU draws the folded result and skips them.
     // A section whose contents are hidden paints its own box only; its children are not walked.
-    if !hidden && !matches!(n.kind, NodeKind::BooleanOp { .. }) {
+    if !content_painted && !hidden && !matches!(n.kind, NodeKind::BooleanOp { .. }) {
         let runs = doc.paint_runs(n);
         walk_list(doc, &n.children, &runs, view_xf, scale, inner, node_opacity, scene, depth + 1, materials);
     }
 
     // Strokes paint over the node's children, like the CPU. Text strokes follow its glyphs and are
     // part of `emit_text`.
-    if n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {
+    if !content_painted && n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {
         emit_stroke(doc, n, m, clip, node_opacity, scene);
     }
 
@@ -655,6 +773,60 @@ fn walk(doc: &Document, id: NodeId, view_xf: Affine, scale: f64, clip: Clip, opa
             scene.push_group(GroupNode { items, opacity: n.opacity.clamp(0.0, 1.0), blend: n.blend, bounds });
         }
     }
+}
+
+/// Build the isolated content layer for a layer-blur material: the node's own fill, children and
+/// stroke, rendered at the frame's device coordinates. The material samples this layer instead of
+/// the frame under the node, which is what makes a layer blur include its children and stroke.
+///
+/// The group keeps a zero bounds so [`crate::render::group_target_rect`] falls back to a full-frame
+/// target: the shader samples by absolute device pixel, and a cropped target would shift it.
+#[allow(clippy::too_many_arguments)]
+fn build_layer_content(
+    doc: &Document,
+    n: &Node,
+    shape: Option<ShapeKind>,
+    m: Affine,
+    view_xf: Affine,
+    scale: f64,
+    inner: Clip,
+    node_opacity: f32,
+    depth: usize,
+    materials: &Materials,
+    width: u32,
+    height: u32,
+) -> Option<GroupNode> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    let (w, h) = (n.width, n.height);
+    let mut content = Scene::new(width, height);
+    if !n.hides_contents() {
+        if w > 0.0 && h > 0.0 {
+            if let NodeKind::Text(_) = n.kind {
+                emit_text(n, m, inner, node_opacity, &mut content);
+            } else if let Some(shape) = shape {
+                emit_sdf_fills(n, shape, m, w, h, inner, node_opacity, &mut content);
+            } else if n.fills.iter().any(|f| f.visible) {
+                emit_path_fills(doc, n, m, inner, node_opacity, &mut content);
+            }
+        }
+        if !matches!(n.kind, NodeKind::BooleanOp { .. }) {
+            let runs = doc.paint_runs(n);
+            walk_list(doc, &n.children, &runs, view_xf, scale, inner, node_opacity, &mut content, depth + 1, materials);
+        }
+        if n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {
+            emit_stroke(doc, n, m, inner, node_opacity, &mut content);
+        }
+    }
+    if !content.is_supported() || content.items.is_empty() {
+        return None;
+    }
+    // `draw_group` does not run material pipelines; a material inside the content would be skipped.
+    if content.items.iter().any(|item| matches!(item, crate::scene::Item::Material(_) | crate::scene::Item::MaterialContent { .. })) {
+        return None;
+    }
+    Some(GroupNode { items: content.items, opacity: 1.0, blend: BlendMode::Normal, bounds: [0.0, 0.0, 0.0, 0.0] })
 }
 
 /// The SDF primitive for a node's box, or `None` when the box needs the tessellated path instead.
@@ -1450,6 +1622,18 @@ fn paint_of(fill: &DocPaint, scene: &mut Scene, name: &str, index: usize) -> Opt
     }
 }
 
+/// A vector mask paints the subtree outline, not the node's own fills. That is only equivalent to
+/// an alpha mask for one simple, fully opaque filled shape; a frame with children, a stroke-only
+/// path, text or a translucent paint needs the CPU's outline rasteriser.
+fn vector_mask_is_one_opaque_shape(node: &Node) -> bool {
+    node.children.is_empty()
+        && node.opacity >= 0.999
+        && matches!(node.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Vector { .. })
+        && !node.has_visible_stroke()
+        && node.fills.iter().filter(|paint| paint.visible).count() == 1
+        && node.fills.iter().find(|paint| paint.visible).and_then(|paint| paint.solid_color()).is_some_and(|color| color.a >= 0.999)
+}
+
 /// Walk a sibling list in the document's paint order, folding `is_mask` nodes and the run that
 /// follows them into mask layers. `runs` comes from [`Document::paint_runs`], so a reverse-z
 /// auto-layout frame paints its first child last, exactly like the CPU.
@@ -1479,9 +1663,10 @@ fn walk_list(
             }
             continue;
         }
-        if node.mask_type == figcraft_doc::MaskType::Vector {
-            // A vector mask paints the subtree outline white; this build draws the mask's own
-            // content instead, which is not the same for strokes and open paths.
+        let vector = node.mask_type == figcraft_doc::MaskType::Vector;
+        if vector && !vector_mask_is_one_opaque_shape(node) {
+            // A vector mask paints the subtree outline; only a single opaque filled primitive has
+            // the same coverage as its fill. Everything else still needs the CPU's outline pass.
             scene.unsupported("mask-vector", format!("`{}` is a vector mask", node.name));
             continue;
         }
@@ -1528,7 +1713,10 @@ fn walk_list(
                 figcraft_doc::MaskType::Luminance => crate::scene::MaskKind::Luminance,
                 _ => crate::scene::MaskKind::Alpha,
             };
-            scene.push_mask(crate::scene::MaskNode { content: content.items, mask: mask_scene.items, kind, aa: crate::scene::MaskAa::Aaa });
+            // A vector mask's edge is a shape edge, not an alpha ramp: snap it at 0.5. Alpha and
+            // luminance masks keep their rendered fractional coverage.
+            let aa = if vector { crate::scene::MaskAa::Binary } else { crate::scene::MaskAa::Aaa };
+            scene.push_mask(crate::scene::MaskNode { content: content.items, mask: mask_scene.items, kind, aa });
         } else {
             scene.absorb_unsupported(mask_scene.unsupported_features());
             scene.absorb_unsupported(content.unsupported_features());
@@ -1961,13 +2149,18 @@ mod tests {
         }
         let scene = build(&doc, page, &view());
         assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        // The layer blur is now an Isolated material: it paints the node's own content layer, not
+        // a sharp fill and not the old fill-only `Item::Blur`.
         assert_eq!(scene.blur_count(), 1);
-        assert_eq!(scene.shapes().count(), 0, "the blurred layer paints the fill, nothing sharp");
-        assert!(matches!(scene.items.first(), Some(crate::scene::Item::Blur(_))));
+        let crate::scene::Item::MaterialContent { material, content } = scene.items.first().expect("one item") else {
+            panic!("the layer blur is an isolated material");
+        };
+        assert!(material.expand > 0.0);
+        assert_eq!(content.items.iter().filter(|item| matches!(item, crate::scene::Item::Shape(_))).count(), 1);
     }
 
     #[test]
-    fn a_layer_blur_over_children_falls_back() {
+    fn a_layer_blur_over_children_becomes_isolated_content() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let frame = doc.create(page, NodeKind::Frame, "Blurred", 10.0, 10.0, 60.0, 40.0).expect("frame");
@@ -1976,8 +2169,11 @@ mod tests {
             n.effects = vec![figcraft_doc::Effect { kind: EffectKind::LayerBlur(figcraft_doc::Blur::uniform(6.0)), visible: true }];
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported(), "the layer's children are part of what the CPU blurs");
-        assert!(scene.unsupported_features().iter().any(|u| u.feature == "effect"));
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let crate::scene::Item::MaterialContent { content, .. } = scene.items.first().expect("one item") else {
+            panic!("children are now part of the isolated content layer");
+        };
+        assert!(content.items.iter().any(|item| matches!(item, crate::scene::Item::Shape(_))), "the child is in the content layer");
     }
 
     #[test]
@@ -2145,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vector_mask_falls_back() {
+    fn a_filled_vector_mask_becomes_a_binary_mask() {
         let mut doc = Document::default();
         let page = doc.pages[0];
         let mask = doc.create(page, NodeKind::Rectangle, "Mask", 20.0, 20.0, 60.0, 40.0).expect("mask");
@@ -2156,7 +2352,26 @@ mod tests {
             n.fills = vec![DocPaint::solid(Color::new(1.0, 1.0, 1.0, 1.0))];
         }
         let scene = build(&doc, page, &view());
-        assert!(!scene.is_supported(), "a vector mask paints its outline, not its content");
+        assert!(scene.is_supported(), "{:?}", scene.unsupported_features());
+        let crate::scene::Item::Mask(mask) = scene.items.first().expect("one item") else {
+            panic!("the run is a masked item");
+        };
+        assert_eq!(mask.aa, crate::scene::MaskAa::Binary, "a vector mask's edge is a shape edge");
+    }
+
+    #[test]
+    fn a_vector_mask_with_children_falls_back() {
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let mask = doc.create(page, NodeKind::Frame, "Mask", 20.0, 20.0, 60.0, 40.0).expect("mask");
+        let _child = doc.create(mask, NodeKind::Rectangle, "Child", 0.0, 0.0, 20.0, 20.0).expect("child");
+        let _content = doc.create(page, NodeKind::Rectangle, "Content", 0.0, 0.0, 150.0, 100.0).expect("content");
+        if let Ok(n) = doc.get_mut(mask) {
+            n.is_mask = true;
+            n.mask_type = figcraft_doc::MaskType::Vector;
+        }
+        let scene = build(&doc, page, &view());
+        assert!(!scene.is_supported(), "a vector mask's outline is not its child fills");
         assert!(scene.unsupported_features().iter().any(|u| u.feature == "mask-vector"));
     }
 
@@ -2418,4 +2633,73 @@ mod tests {
         assert!(!scene.is_supported(), "the layer's children would be part of what the CPU scatters");
         assert!(scene.unsupported_features().iter().any(|u| u.feature == "effect"));
     }
+
+    /// 材质拿到的是节点自己的形状，不只是外接框：四个圆角按 `[tl, tr, br, bl]` 原样进 item，
+    /// 背景模糊的解析覆盖和 glass 的圆角边缘都靠它。`wants_mips` 也只由源码是否读
+    /// `sceneMips` 决定。
+    #[test]
+    fn a_material_node_carries_its_corner_radii_and_mip_wish() {
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let id = doc.create(page, NodeKind::Rectangle, "Rounded", 10.0, 20.0, 100.0, 50.0).expect("a rectangle");
+        if let Ok(n) = doc.get_mut(id) {
+            n.corners.radii = [12.0, 8.0, 4.0, 2.0];
+        }
+        let mut materials = Materials::new();
+        materials.add(id, "test/background_blur.wgsl", "// sceneMips\n@fragment fn fs(@location(0) uv: vec2<f32>, @location(1) px: vec2<f32>) -> @location(0) vec4<f32> { return textureSampleLevel(sceneMips, sceneSamp, px, 0.0); }");
+
+        let scene = build_with(&doc, page, &view(), &materials);
+        let material = scene
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::scene::Item::Material(material) => Some(material),
+                _ => None,
+            })
+            .expect("a material item");
+        assert_eq!(material.corners, [12.0, 8.0, 4.0, 2.0]);
+        assert!(scene.materials[material.program as usize].wants_mips);
+    }
+}
+
+/// 材质会画出自己框外多少：材质在源码里声明 `// @fx expand u.blur u.spread u.dx u.dy`，
+/// 把这些参数取绝对值求和（文档 px）。名字按 `@fx param u.<field>` 的声明顺序对上 `user`
+/// 里的槽位——和 host 装控件的顺序是同一条规则，所以不需要第二张表。
+/// Figma 对应的是顶点阶段按 `blurRadius` 外扩 quad；这边把它变成材质自己的声明。
+pub(crate) fn material_expand(source: &str, user: &[f32; 16]) -> f32 {
+    let mut names: Vec<&str> = Vec::new();
+    let mut wanted: Vec<&str> = Vec::new();
+    for line in source.lines() {
+        let Some(rest) = line.trim().strip_prefix("// @fx ") else { continue };
+        let mut it = rest.split_whitespace();
+        match it.next() {
+            Some("param") => {
+                if let Some(field) = it.next() {
+                    names.push(field);
+                }
+            }
+            Some("expand") => wanted.extend(it),
+            _ => {}
+        }
+    }
+    let mut sum = 0.0;
+    for want in wanted {
+        if let Some(i) = names.iter().position(|n| *n == want) {
+            sum += user.get(i).copied().unwrap_or(0.0).abs();
+        }
+    }
+    sum
+}
+
+/// 材质拿到的盒：文本用**排版结果**（文本自己占的盒 + 基线位移），其他节点用布局盒。
+/// `Node::width/height` 对文本是排版容器（frame 给的那个框），拿它当盒会把材质画满整框。
+fn material_box(n: &Node, m: Affine) -> (f64, f64, Affine) {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        if let Some((layout, dy)) = figcraft_text::layout_node(n) {
+            if layout.width > 0.0 && layout.height > 0.0 {
+                return (layout.width, layout.height, m * Affine::translate((0.0, dy)));
+            }
+        }
+    }
+    (n.width, n.height, m)
 }

@@ -43,6 +43,9 @@ pub struct Job {
     pub doc: Arc<Document>,
     pub page: NodeId,
     pub view: View,
+    /// The canvas's document-space render units for this frame. `run_gpu` uses their count/side to
+    /// choose the tiled executor; empty (preview/drag/test jobs) keeps the whole-frame path.
+    pub units: Vec<super::tiles::UnitKey>,
     pub outline: bool,
     pub outline_extras: figcraft_render::Outline,
     pub outlined: Vec<NodeId>,
@@ -1547,6 +1550,7 @@ pub(super) fn view_job(doc: Arc<Document>, page: NodeId, view: View, bands: &[fi
         doc,
         page,
         view,
+        units: Vec::new(),
         outline: false,
         outline_extras: figcraft_render::Outline::default(),
         outlined: Vec::new(),
@@ -1647,6 +1651,7 @@ fn build_overview(job: &Job, retained: &mut Retained, mats: &mut Materials) -> O
         doc: job.doc.clone(),
         page: job.page,
         view,
+        units: Vec::new(),
         outline: false,
         outline_extras: figcraft_render::Outline::default(),
         outlined: Vec::new(),
@@ -1682,6 +1687,7 @@ fn build_overview(job: &Job, retained: &mut Retained) -> Option<Overview> {
         doc: job.doc.clone(),
         page: job.page,
         view,
+        units: Vec::new(),
         outline: false,
         outline_extras: figcraft_render::Outline::default(),
         outlined: Vec::new(),
@@ -1978,23 +1984,56 @@ fn material_source(path: &str) -> Option<String> {
     text.filter(|_| stamp.is_some())
 }
 
+/// The item-contract source for a bound material path.
+///
+/// `glass.wgsl` is still the frozen whole-page shader: raster export and the old runner read it, so
+/// it keeps its own bindings and its `u` block. The scene item path uses `glass_item.wgsl` (same
+/// seven `@fx` controls, analytic SDF, `sceneMips`) when that file sits next to it; the binding path
+/// and its per-node parameter values stay unchanged, so old documents keep their sliders.
+#[cfg(feature = "gpu")]
+fn item_material_source(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let item_name = match p.file_name()? {
+        name if name == "glass.wgsl" => Some("glass_item.wgsl"),
+        name if name == "layer_blur.wgsl" => Some("layer_blur_item.wgsl"),
+        _ => None,
+    };
+    if let Some(name) = item_name {
+        let item = p.with_file_name(name);
+        if item.is_file() {
+            if let Some(source) = material_source(&item.to_string_lossy()) {
+                return Some(source);
+            }
+        }
+    }
+    material_source(path)
+}
+
 /// The materials on this page that the GPU scene can draw **as items**.
 ///
 /// Today that means: the file reads, and it declares no bindings of its own — the host supplies
-/// `sceneTex`, `sceneSamp` and `host` at group 0 and nothing else. A material that wants its own
-/// uniform or texture still goes through the old whole-page channel; it is not guessed at here.
+/// `sceneTex`, `sceneSamp`, `host` and `sceneMips` at group 0 and nothing else. A material that
+/// wants its own uniform or texture still goes through the old whole-page channel; it is not
+/// guessed at here.
 #[cfg(feature = "gpu")]
-fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Materials {
+pub(crate) fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Materials {
     let mut out = figcraft_gpu::doc_scene::Materials::new();
     for id in material_ids(doc, page) {
         let Some(binding) = crate::wgsl_material::read_binding(doc, id) else { continue };
-        let Some(source) = material_source(&binding.path) else { continue };
+        let Some(source) = item_material_source(&binding.path) else { continue };
         if source.contains("@group(") {
             continue;
-        }
-        out.add(id, binding.path, source);
+        }        let user = crate::wgsl_material::item_user_block(&binding);
+        out.add_with_user(id, binding.path, source, user);
     }
     out
+}
+
+/// Whether every material bound on `page` is drawn by the scene's item channel, so an export can
+/// take the same GPU scene as the canvas and needs no legacy whole-page material pass.
+#[cfg(feature = "gpu")]
+pub(crate) fn page_materials_served(doc: &Document, page: NodeId) -> bool {
+    material_ids(doc, page).len() == served_materials(doc, page).len()
 }
 
 /// Whether any node on this page is bound to an external `.wgsl` material that the scene cannot
@@ -2034,18 +2073,57 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     if page_has_unserved_material(job) {
         return None;
     }
-    let t0 = std::time::Instant::now();
-    // 偏好（`prefs.render_backend`，默认 auto）与场景支持度都在 `render_if_gpu` 里判：
-    // 不支持就返回 `None`，这里整帧让回 CPU，不做「一半 GPU 一半 CPU」。
-    let viewport = figcraft_gpu::Viewport::from_view(view);
-    let materials = served_materials(&job.doc, job.page);
-    let scene = figcraft_gpu::doc_scene::build_with(&job.doc, job.page, &viewport, &materials);
-    // 拒绝了就要说为什么：这一帧会整帧让回 CPU，日志里只看到「栅格」的时候，原因在这里。
-    if !scene.is_supported() && render_log() {
-        eprintln!("[render] {}x{} gpu declined unsupported={:?}", view.width, view.height, scene.unsupported_features());
+    if !figcraft_gpu::prefs::effective().is_gpu() {
+        return None;
     }
+    let t0 = std::time::Instant::now();
+    // This is the backend-neutral entry, not a second scene builder: the canvas and the export /
+    // preview paths now agree on `RenderRequest` and on the backend's own Unsupported boundary.
+    let mut request = figcraft_pipeline::RenderRequest::canvas(
+        job.doc.clone(),
+        job.page,
+        figcraft_pipeline::ViewSpec::new(view.origin, view.scale, view.width, view.height),
+    );
+    // R3a: the canvas has already enumerated the document-space units. Use the same 512 px grid;
+    // a page with a frame-reading effect (glass/backdrop) is retried whole below, because tiling
+    // cannot reproduce a reach wider than the bleed.
+    if job.units.len() > 1 {
+        let side = job.units.first().map(|unit| unit.side).unwrap_or(super::tiles::TILE_SIDE);
+        request.tiles = figcraft_pipeline::TilePolicy::Tiled(figcraft_pipeline::TileConfig {
+            side,
+            bleed: 32,
+            max_tiles: super::tiles::MAX_TILES as u32,
+        });
+    }
+    let materials = served_materials(&job.doc, job.page);
+    let mut backend = figcraft_gpu::pipeline_backend::GpuBackend::shared()?;
+    let output = match backend.render_with_materials(&request, &materials) {
+        Ok(output) => output,
+        Err(error) if request.tiles != figcraft_pipeline::TilePolicy::Whole => {
+            if render_log() {
+                eprintln!("[render] {}x{} tiled gpu declined ({error:?}); retrying whole", view.width, view.height);
+            }
+            request.tiles = figcraft_pipeline::TilePolicy::Whole;
+            match backend.render_with_materials(&request, &materials) {
+                Ok(output) => output,
+                Err(error) => {
+                    if render_log() {
+                        eprintln!("[render] {}x{} gpu backend declined: {error:?}", view.width, view.height);
+                    }
+                    return None;
+                }
+            }
+        }
+        Err(error) => {
+            // 拒绝了就要说为什么：这一帧会整帧让回 CPU，日志里只看到「栅格」的时候，原因在这里。
+            if render_log() {
+                eprintln!("[render] {}x{} gpu backend declined: {error:?}", view.width, view.height);
+            }
+            return None;
+        }
+    };
     // 回读的正是**预乘** RGBA（和 tiny-skia 的 Pixmap 同一种排布）。
-    let mut data = figcraft_gpu::render::render_if_gpu(&scene)?;
+    let mut data = output.image.data;
     if data.len() != (view.width as usize) * (view.height as usize) * 4 {
         return None;
     }
@@ -2053,7 +2131,10 @@ fn run_gpu(job: &Job, view: &View) -> Option<Done> {
     let image = wrap_bgra(view.width, view.height, data);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if render_log() {
-        eprintln!("[render] {}x{} {ms:.1}ms gpu shapes={} meshes={}", view.width, view.height, scene.shapes().count(), scene.mesh_count());
+        eprintln!(
+            "[render] {}x{} {ms:.1}ms gpu backend build={:?} render={:?}",
+            view.width, view.height, output.stats.build, output.stats.render
+        );
     }
     Some(Done {
         doc: job.doc.clone(),
@@ -2494,6 +2575,7 @@ mod async_refine_tests {
             doc: Arc::new(doc),
             page,
             view: View { origin: (0.0, 0.0), scale: 1.0, width: 140, height: 140 },
+            units: Vec::new(),
             outline: false,
             outline_extras: figcraft_render::Outline::default(),
             outlined: Vec::new(),
@@ -2637,6 +2719,7 @@ mod material_apply_tests {
             doc: std::sync::Arc::new(doc),
             page,
             view: View { origin: (0.0, 0.0), scale, width: side, height: side },
+            units: Vec::new(),
             outline: false,
             outline_extras: figcraft_render::Outline::default(),
             outlined: Vec::new(),
@@ -2831,7 +2914,12 @@ mod material_apply_tests {
         doc.get_mut(bg).expect("bg").fills = solid("3040C0");
         let frame = doc.create(page, figcraft_doc::NodeKind::Frame, "Glass", 20.0, 20.0, 100.0, 100.0).expect("frame");
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/wgsl/glass.wgsl");
-        let binding = crate::wgsl_material::WgslMaterialBinding::new(path.to_string_lossy());
+        let mut binding = crate::wgsl_material::WgslMaterialBinding::new(path.to_string_lossy());
+        // A full-height lens: at the default Depth 20 the middle of this 100 px frame is past the
+        // bend and the pane is just the backdrop, so the preview could equal the material-less
+        // picture byte for byte. Depth 100 keeps the lens over the whole frame, which is what this
+        // test is about: the preview must carry the material *and* the child.
+        binding.params.insert("u.depth".to_string(), 100.0);
         doc.get_mut(frame).expect("frame").plugin_data.insert(crate::wgsl_material::BINDING_KEY.into(), binding.to_json());
         let chip = doc.create(frame, figcraft_doc::NodeKind::Rectangle, "Chip", 10.0, 10.0, 80.0, 80.0).expect("chip");
         doc.get_mut(chip).expect("chip").fills = solid("E01818");
@@ -2842,7 +2930,13 @@ mod material_apply_tests {
         let mut renders = super::Renders::with_threshold(0.0);
         let _ = renders.refine(&job_for_at_scale(doc.clone(), page, 1.0));
         let preview = renders.preview(&job).expect("a preview");
-        let raw = preview_with(&job, &mut Retained::default()).expect("a plain preview");
+        // 没有绑定的同一份文档：它仍有容器和红色子节点，但没有玻璃。预览必须与它不同（玻璃
+        // 在），而且中心仍能看见子节点。
+        let mut plain_doc = doc.clone();
+        plain_doc.node_mut(frame).expect("frame").plugin_data.remove(crate::wgsl_material::BINDING_KEY);
+        let mut plain_job = job_for_at_scale(plain_doc, page, 2.0);
+        plain_job.zoom_preview = true;
+        let raw = preview_with(&plain_job, &mut Retained::default()).expect("a plain preview");
         let a = preview.image.as_bytes(0).map(|b| b.to_vec()).expect("pixels");
         let b = raw.image.as_bytes(0).map(|b| b.to_vec()).expect("pixels");
         assert_eq!(a.len(), b.len(), "same coarse size");
@@ -2855,10 +2949,7 @@ mod material_apply_tests {
         };
         let (cx, cy) = (w / 2, h / 2);
         let p = at(&a, cx, cy);
-        let q = at(&b, cx, cy);
-        // BGRA：红子节点 = 蓝色通道高、绿色通道低。
         assert!(p[2] > 150 && p[1] < 90, "the child is in the preview: {p:?}");
-        assert!(!(q[2] > 150 && q[1] < 90), "and it was missing without the material pass: {q:?}");
     }
 
     /// 子层只渲染它自己那一块。以前每个材质节点都把整个视口再光栅化一遍（外加一次全图 alpha
@@ -2991,6 +3082,7 @@ mod overscan_tests {
             doc: std::sync::Arc::new(doc),
             page,
             view: view.clone(),
+            units: Vec::new(),
             outline: false,
             outline_extras: figcraft_render::Outline::default(),
             outlined: Vec::new(),

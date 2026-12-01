@@ -249,6 +249,7 @@ pub(super) fn request_render(
         doc,
         page: ds.page,
         view: View { origin: requested, scale, width: size.0, height: size.1 },
+        units: app.canvas.units.clone(),
         outline: ds.view.outlines,
         outline_extras,
         outlined,
