@@ -2016,7 +2016,7 @@ fn item_material_source(path: &str) -> Option<String> {
 /// wants its own uniform or texture still goes through the old whole-page channel; it is not
 /// guessed at here.
 #[cfg(feature = "gpu")]
-fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Materials {
+pub(crate) fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Materials {
     let mut out = figcraft_gpu::doc_scene::Materials::new();
     for id in material_ids(doc, page) {
         let Some(binding) = crate::wgsl_material::read_binding(doc, id) else { continue };
@@ -2027,6 +2027,13 @@ fn served_materials(doc: &Document, page: NodeId) -> figcraft_gpu::doc_scene::Ma
         out.add_with_user(id, binding.path, source, user);
     }
     out
+}
+
+/// Whether every material bound on `page` is drawn by the scene's item channel, so an export can
+/// take the same GPU scene as the canvas and needs no legacy whole-page material pass.
+#[cfg(feature = "gpu")]
+pub(crate) fn page_materials_served(doc: &Document, page: NodeId) -> bool {
+    material_ids(doc, page).len() == served_materials(doc, page).len()
 }
 
 /// Whether any node on this page is bound to an external `.wgsl` material that the scene cannot

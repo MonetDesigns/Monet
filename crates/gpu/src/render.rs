@@ -3573,11 +3573,37 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         self.render_document_tiled(doc, id, viewport, self.max_side)
     }
 
+    /// [`render_document`](Self::render_document) with the front end's item-contract materials.
+    /// Materials draw where their node sits, exactly like a canvas frame; a material the scene
+    /// cannot serve makes `build_subtree_with` mark the scene unsupported, so the caller keeps the
+    /// CPU path instead of getting a half-drawn export.
+    pub fn render_document_with_materials(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        viewport: &Viewport,
+        materials: &doc_scene::Materials,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_document_tiled_with_materials(doc, id, viewport, self.max_side, materials)
+    }
+
     /// Draw `doc` at `viewport`, splitting it into tiles no larger than `max_side`. Frames whose
     /// effects read across tile bounds are refused so the CPU keeps them: tiling a blurred or
     /// grained frame would leave seams or shifted patterns.
     pub fn render_document_tiled(&mut self, doc: &Document, id: NodeId, viewport: &Viewport, max_side: u32) -> Result<Vec<u8>, RenderError> {
         self.render_document_tiled_with(doc, id, viewport, max_side, ExportControl::default())
+    }
+
+    /// [`render_document_tiled`](Self::render_document_tiled) with materials.
+    pub fn render_document_tiled_with_materials(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        viewport: &Viewport,
+        max_side: u32,
+        materials: &doc_scene::Materials,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_document_tiled_impl(doc, id, viewport, max_side, ExportControl::default(), Some(materials))
     }
 
     /// [`render_document_tiled`](Self::render_document_tiled) with a cancel token and progress
@@ -3589,7 +3615,19 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         id: NodeId,
         viewport: &Viewport,
         max_side: u32,
+        control: ExportControl<'_>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_document_tiled_impl(doc, id, viewport, max_side, control, None)
+    }
+
+    fn render_document_tiled_impl(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        viewport: &Viewport,
+        max_side: u32,
         mut control: ExportControl<'_>,
+        materials: Option<&doc_scene::Materials>,
     ) -> Result<Vec<u8>, RenderError> {
         let (w, h) = (viewport.width, viewport.height);
         if w == 0 || h == 0 {
@@ -3621,7 +3659,11 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             return Err(err);
         }
 
-        let full = doc_scene::build_subtree(doc, id, viewport);
+        let build = |view: &Viewport| match materials {
+            Some(materials) => doc_scene::build_subtree_with(doc, id, view, materials),
+            None => doc_scene::build_subtree(doc, id, view),
+        };
+        let full = build(viewport);
         if !full.is_supported() {
             return Err(RenderError::Unsupported(full.unsupported_features().to_vec()));
         }
@@ -3652,7 +3694,7 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
                     width: tw,
                     height: th,
                 };
-                let scene = doc_scene::build_subtree(doc, id, &tile);
+                let scene = build(&tile);
                 if !scene.is_supported() {
                     return Err(RenderError::Unsupported(scene.unsupported_features().to_vec()));
                 }
@@ -4778,6 +4820,23 @@ pub fn render_document_if_gpu(doc: &Document, id: NodeId, viewport: &Viewport) -
     let global = global()?;
     let mut renderer = global.lock().ok()?;
     renderer.render_document(doc, id, viewport).ok()
+}
+
+/// [`render_document_if_gpu`] with the item-contract materials the front end loaded. This is the
+/// export path's way into the same scene the canvas uses: no second material runtime, no
+/// whole-page runner.
+pub fn render_document_if_gpu_with_materials(
+    doc: &Document,
+    id: NodeId,
+    viewport: &Viewport,
+    materials: &doc_scene::Materials,
+) -> Option<Vec<u8>> {
+    if !crate::prefs::effective().is_gpu() {
+        return None;
+    }
+    let global = global()?;
+    let mut renderer = global.lock().ok()?;
+    renderer.render_document_with_materials(doc, id, viewport, materials).ok()
 }
 
 /// A document-space matrix as the affine helper `scene` expects, for callers that build scenes.

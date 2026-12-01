@@ -43,7 +43,11 @@ fn gpu_frame_supported(doc: &Document, ids: &[NodeId], view: &figcraft_render::V
         return false;
     }
     match ids {
-        [id] => doc_scene::build_subtree(doc, *id, &Viewport::from_view(view)).is_supported(),
+        [id] => {
+            let Some(page) = doc.page_of(*id) else { return false };
+            let materials = crate::canvas::render_worker::served_materials(doc, page);
+            doc_scene::build_subtree_with(doc, *id, &Viewport::from_view(view), &materials).is_supported()
+        }
         _ => false,
     }
 }
@@ -54,7 +58,9 @@ fn render_frame_gpu(doc: &Document, ids: &[NodeId], view: &figcraft_render::View
     // A multi-selection frame is not one subtree: return `None` so the CPU path renders every id
     // in the selection. Rendering just the first would silently drop the rest.
     let [id] = ids else { return None };
-    let data = figcraft_gpu::render::render_document_if_gpu(doc, *id, &Viewport::from_view(view))?;
+    let page = doc.page_of(*id)?;
+    let materials = crate::canvas::render_worker::served_materials(doc, page);
+    let data = figcraft_gpu::render::render_document_if_gpu_with_materials(doc, *id, &Viewport::from_view(view), &materials)?;
     #[cfg(test)]
     GPU_FRAME_CALLS.with(|calls| calls.set(calls.get() + 1));
     figcraft_render::pixmap_from_premultiplied_rgba(data, view.width, view.height)
@@ -69,6 +75,31 @@ fn render_export(doc: &Document, ids: &[NodeId], area: Rect, scale: f64) -> Opti
     let specs = shade_gpu::specs(doc, page);
     if specs.is_empty() {
         return None;
+    }
+
+    // One subtree whose materials all run on the item channel: draw it in the same scene the
+    // canvas uses and do not start the legacy whole-page runner at all. Multi-selection, page
+    // exports and materials with their own bindings keep the CPU + `ShadeBoard` path below.
+    if let [id] = ids
+        && !doc.pages.contains(id)
+        && crate::canvas::render_worker::page_materials_served(doc, page)
+        && area.x0.is_finite()
+        && area.y0.is_finite()
+        && area.width().is_finite()
+        && area.height().is_finite()
+        && area.width() > 0.0
+        && area.height() > 0.0
+    {
+        let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
+        let width = (area.width() * scale - 1e-6).ceil().max(1.0);
+        let height = (area.height() * scale - 1e-6).ceil().max(1.0);
+        if width <= 16_384.0 && height <= 16_384.0 {
+            let viewport = Viewport { origin: (area.x0, area.y0), scale, width: width as u32, height: height as u32 };
+            let materials = crate::canvas::render_worker::served_materials(doc, page);
+            if let Some(data) = figcraft_gpu::render::render_document_if_gpu_with_materials(doc, *id, &viewport, &materials) {
+                return figcraft_render::pixmap_from_premultiplied_rgba(data, viewport.width, viewport.height);
+            }
+        }
     }
 
     let board = ShadeBoard::new(specs);
@@ -214,7 +245,16 @@ mod tests {
         };
         let (c, g) = (at(&cpu), at(&gpu));
         assert_ne!(c, g, "the export must not fall back to the flat fill: cpu={c:?} gpu={g:?}");
-        let diff: u32 = (0..3).map(|i| c[i].abs_diff(g[i]) as u32).sum();
-        assert!(diff > 24, "the material must change the exported pixel: cpu={c:?} gpu={g:?}");
+        assert_eq!((cpu.width(), cpu.height()), (gpu.width(), gpu.height()), "the GPU export must keep the CPU size");
+        // The item glass is close to the card's own fill at its centre (R4e's parity allows 40
+        // levels), so a single-pixel threshold would pin this test to the legacy shader. Require the
+        // material to change at least 1% of the picture instead — a fallback would change nothing.
+        let tol = figcraft_gpu::diff::Tolerance { per_channel: 8, max_bad_ratio: 0.0 };
+        let report = figcraft_gpu::diff::compare(cpu.data(), gpu.data(), tol).expect("same size");
+        assert!(
+            report.bad_ratio > 0.01,
+            "the material must change the exported picture, not just one pixel: {}",
+            report.summary()
+        );
     }
 }
