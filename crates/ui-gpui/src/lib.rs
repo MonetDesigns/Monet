@@ -193,6 +193,9 @@ mod naming;
 /// 通用对话框框架（A19）：所有对话框共用一套数据模型 + 冻结的 `widgets/` 控件 + 命令队列。
 mod dialogs;
 
+/// 偏好设置：一个**独立的 OS 窗口**（不是画布窗口里的模态层），左栏分类、主题颜色变量表。
+mod prefs_window;
+
 /// 通用 GPUI 控件：section header、panel section、icon button 以及输入框系列。
 pub mod widgets;
 
@@ -1042,6 +1045,9 @@ pub struct CanvasView {
     /// A16：本视图之外的 OS 窗口（共享同一会话）。
     windows: std::rc::Rc<std::cell::RefCell<windows::Windows>>,
 
+    /// 偏好设置窗口的句柄（独立 OS 窗口）。窗口关掉后句柄失效，下次打开重建。
+    prefs_window: Option<gpui::AnyWindowHandle>,
+
     /// 每个窗口的私有 UI 状态（`PaneState`）；`pane_wid` 是当前换入的那个窗口。
     panes: std::collections::HashMap<u64, PaneState>,
     pane_wid: u64,
@@ -1081,6 +1087,50 @@ fn take_pick_owner_on_close(owner: &mut Option<u64>, wid: u64) -> bool {
 }
 
 impl CanvasView {
+    /// 偏好设置窗口读的那份偏好（只读）。
+    ///
+    /// 偏好窗口是另一个 `Window` 的 root view，拿不到本模块私有的 `app`，所以由这里开口；
+    /// 写回一律走 [`Self::run_from_other_window`] 的同一条命令通道，绝不另存一份值。
+    pub(crate) fn prefs(&self) -> &figcraft_engine::Prefs {
+        &self.app.session.prefs
+    }
+
+    /// 从别的窗口（偏好设置）执行一条引擎命令，返回错误的可读文本。
+    ///
+    /// 与画布窗口里 `sync_ui_requests` 的收尾一致：命令成功就重画本视图，让新主题/新语言
+    /// 立刻落到画布上；失败不弹窗，交给调用方写在它自己的状态行里。
+    pub(crate) fn run_from_other_window(&mut self, id: &str, params: serde_json::Value, cx: &mut Context<Self>) -> Option<String> {
+        match self.app.session.execute(id, &params) {
+            Ok(_) => {
+                cx.notify();
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        }
+    }
+
+    /// 打开偏好设置窗口；已经开着就把它提到前面。
+    ///
+    /// `open_window` 会**同步**画首帧，而首帧读的就是本视图，所以建窗必须推到 `cx.defer`
+    /// （等价 `windows::open_now` 的约束），否则会撞上「CanvasView 正在更新」的断言。
+    fn open_prefs_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.prefs_window.as_ref()
+            && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        {
+            return;
+        }
+        self.prefs_window = None;
+        let this = cx.entity();
+        cx.defer(move |cx| {
+            // 两个窗口同一帧都收到请求时只开一个：先到的那个已经在 `defer` 里登记了句柄。
+            if this.read(cx).prefs_window.is_some() {
+                return;
+            }
+            let opened = prefs_window::open(this.clone(), cx);
+            this.update(cx, |this, _| this.prefs_window = opened);
+        });
+    }
+
     /// CodeRabbit PR#24: bind the shared session to the document this window is showing. The same
     /// root entity is mounted in several OS windows, so `session.active` set by the last window to
     /// render is not necessarily the one an input event belongs to. Call this at the start of any
@@ -1693,6 +1743,7 @@ impl CanvasView {
             a11y: a11y::KeyboardNav::default(),
 
             windows: std::rc::Rc::new(std::cell::RefCell::new(windows::Windows::default())),
+            prefs_window: None,
             panes: std::collections::HashMap::new(),
             pane_wid: 0,
 
@@ -2711,6 +2762,13 @@ impl CanvasView {
 
             // A19：所有 `dialog.*` 请求（以及少数需要输入的命令）先走通用对话框框架。
             // 框架返回 None 的请求继续交给下面四块整面板的 `ui_action`，互不遮挡。
+
+            // 偏好设置不是一个对话框：引擎发 `dialog.preferences` 时打开**独立的 OS 窗口**，
+            // 不再在画布窗口里叠模态层（同一个窗口只开一个，再点主菜单就把它提到前面）。
+            if r.kind == "dialog.preferences" || r.kind == "app.preferences" {
+                self.open_prefs_window(cx);
+                continue;
+            }
 
             if let Some(kind) = dialogs::ui_action(&r.kind, &r.data) {
                 // A18：`file.close` 拒绝脏文档时带上被关闭标签的下标。先切到那个标签，
@@ -7619,7 +7677,8 @@ impl Render for CanvasView {
 
         let accent = crate::theme::Accent::from_str(&self.app.session.prefs.accent);
 
-        self.app.theme = crate::theme::Tokens::new(dark, accent);
+        // 偏好里那套「主题颜色」调色板叠在内置主题上（Preferences ▸ 主题颜色）。
+        self.app.theme = crate::theme::tokens_for(dark, accent, &self.app.session.prefs.theme_table);
 
         crate::widgets::set_tokens(self.app.theme);
 

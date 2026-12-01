@@ -227,6 +227,221 @@ fn pref(s: &mut Session, p: &Value, f: fn(&mut crate::Prefs) -> &mut bool) -> Re
     Ok(json!({"on": *slot}))
 }
 
+// ── Preferences ▸ Theme colours ────────────────────────────────────────────────────────────
+// The table is fixed slots down the side and palettes across: a column is added, renamed, moved or
+// removed here, and at most one palette is the light theme and one the dark theme. The UI owns the
+// slot list (its own tokens); these commands only check that a slot key and a colour are sane.
+
+/// The index of the palette a theme-table command names.
+fn theme_at(s: &Session, cmd: &str, p: &Value) -> Result<usize> {
+    let id = req_string(cmd, p, "palette")?;
+    s.prefs.theme_table.index(&id).ok_or_else(|| bad(cmd, format!("`{id}` is not a theme palette")))
+}
+
+/// `theme.addPalette`: a new, unused column (nothing changes in the window until it is set as the
+/// light or dark theme).
+fn theme_add(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.addPalette";
+    if s.prefs.theme_table.palettes.len() >= crate::MAX_THEME_PALETTES {
+        return Err(bad(CMD, format!("a table keeps at most {} palettes", crate::MAX_THEME_PALETTES)));
+    }
+    let table = &mut s.prefs.theme_table;
+    let base = string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let name = table.unique_name(&base.unwrap_or_else(|| format!("Palette {}", table.palettes.len() + 1)));
+    let id = table.next_id();
+    table.palettes.push(crate::ThemePalette { id: id.clone(), name, kind: String::new(), colors: Default::default() });
+    s.prefs_unsaved = true;
+    Ok(json!({"palette": id, "palettes": s.prefs.theme_table.palettes.len()}))
+}
+
+/// `theme.setPaletteKind`: make a column the light theme, the dark theme, or neither. Choosing a
+/// palette for a role releases whichever palette had it; the released one stays in the table.
+fn theme_kind(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.setPaletteKind";
+    let i = theme_at(s, CMD, p)?;
+    let kind = req_string(CMD, p, "kind")?.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "" | "light" | "dark") {
+        return Err(bad(CMD, "`kind` must be light, dark or blank (not in use)"));
+    }
+    let id = s.prefs.theme_table.palettes[i].id.clone();
+    {
+        let table = &mut s.prefs.theme_table;
+        if kind != "light" && table.light.as_deref() == Some(id.as_str()) {
+            table.light = None;
+        }
+        if kind != "dark" && table.dark.as_deref() == Some(id.as_str()) {
+            table.dark = None;
+        }
+        if kind == "light" {
+            table.light = Some(id.clone());
+        }
+        if kind == "dark" {
+            table.dark = Some(id.clone());
+        }
+        table.sync_kinds();
+    }
+    s.prefs_unsaved = true;
+    Ok(json!({"palette": id, "kind": kind, "light": s.prefs.theme_table.light, "dark": s.prefs.theme_table.dark}))
+}
+
+/// `theme.setColor`: write one slot of one palette (`color` blank clears it, so the slot follows the
+/// built-in theme again).
+fn theme_color_set(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.setColor";
+    let i = theme_at(s, CMD, p)?;
+    let slot = req_string(CMD, p, "slot")?;
+    if !crate::theme_slot_key(&slot) {
+        return Err(bad(CMD, "`slot` must be a theme colour slot key (lower-case letters, digits, _)"));
+    }
+    let raw = req_string(CMD, p, "color")?;
+    let value = if raw.trim().is_empty() {
+        None
+    } else {
+        Some(crate::theme_color(&raw).ok_or_else(|| bad(CMD, "`color` must be #rgb, #rrggbb or #rrggbbaa"))?)
+    };
+    let palette = &mut s.prefs.theme_table.palettes[i];
+    match &value {
+        Some(c) => {
+            palette.colors.insert(slot.clone(), c.clone());
+        }
+        None => {
+            palette.colors.remove(&slot);
+        }
+    }
+    s.prefs_unsaved = true;
+    Ok(json!({"palette": palette.id, "slot": slot, "color": value}))
+}
+
+/// `theme.renamePalette`: a non-empty name (made unique by adding a number).
+fn theme_rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.renamePalette";
+    let i = theme_at(s, CMD, p)?;
+    let name: String = req_string(CMD, p, "name")?.trim().chars().filter(|c| !c.is_control()).take(48).collect();
+    if name.is_empty() {
+        return Err(bad(CMD, "a palette needs a name"));
+    }
+    let id = s.prefs.theme_table.palettes[i].id.clone();
+    let taken = s.prefs.theme_table.palettes.iter().any(|q| q.id != id && q.name == name);
+    let name = if taken { s.prefs.theme_table.unique_name(&name) } else { name };
+    s.prefs.theme_table.palettes[i].name = name.clone();
+    s.prefs_unsaved = true;
+    Ok(json!({"palette": id, "name": name}))
+}
+
+/// `theme.duplicatePalette`: a copy of a column, right after it, never in use.
+fn theme_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.duplicatePalette";
+    let i = theme_at(s, CMD, p)?;
+    if s.prefs.theme_table.palettes.len() >= crate::MAX_THEME_PALETTES {
+        return Err(bad(CMD, format!("a table keeps at most {} palettes", crate::MAX_THEME_PALETTES)));
+    }
+    let table = &mut s.prefs.theme_table;
+    let mut copy = table.palettes[i].clone();
+    copy.id = table.next_id();
+    copy.name = table.unique_name(&format!("{} copy", copy.name));
+    copy.kind = String::new();
+    let id = copy.id.clone();
+    let name = copy.name.clone();
+    table.palettes.insert(i + 1, copy);
+    s.prefs_unsaved = true;
+    Ok(json!({"palette": id, "name": name}))
+}
+
+/// `theme.movePalette`: put a column at index `to` (clamped to the table's ends).
+fn theme_move(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.movePalette";
+    let i = theme_at(s, CMD, p)?;
+    let to = req_index(CMD, p, "to")?;
+    let table = &mut s.prefs.theme_table;
+    let palette = table.palettes.remove(i);
+    let to = to.min(table.palettes.len());
+    let id = palette.id.clone();
+    table.palettes.insert(to, palette);
+    s.prefs_unsaved = true;
+    Ok(json!({"palette": id, "to": to}))
+}
+
+/// `theme.removePalette`: drop a column (the theme goes back to the built-in one if it used it).
+fn theme_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.removePalette";
+    let i = theme_at(s, CMD, p)?;
+    let table = &mut s.prefs.theme_table;
+    let palette = table.palettes.remove(i);
+    if table.light.as_deref() == Some(palette.id.as_str()) {
+        table.light = None;
+    }
+    if table.dark.as_deref() == Some(palette.id.as_str()) {
+        table.dark = None;
+    }
+    table.sync_kinds();
+    s.prefs_unsaved = true;
+    Ok(json!({"removed": palette.id, "palettes": s.prefs.theme_table.palettes.len()}))
+}
+
+/// `theme.exportTable`: write the table as JSON (`path` is the file's full path).
+fn theme_export(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.exportTable";
+    let path = req_string(CMD, p, "path")?;
+    let text = serde_json::to_string_pretty(&s.prefs.theme_table).map_err(|e| bad(CMD, e.to_string()))?;
+    std::fs::write(&path, format!("{text}\n")).map_err(|e| bad(CMD, format!("writing {path}: {e}")))?;
+    Ok(json!({"path": path, "palettes": s.prefs.theme_table.palettes.len()}))
+}
+
+/// `theme.importTable`: merge a table from JSON. A palette whose id is already here is replaced, a
+/// new one is appended (never at the cost of the current light/dark choice unless the file names
+/// one). The file may be the exported table or a bare array of palettes.
+fn theme_import(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "theme.importTable";
+    let path = req_string(CMD, p, "path")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| bad(CMD, format!("reading {path}: {e}")))?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| bad(CMD, format!("{path} is not JSON: {e}")))?;
+    let mut incoming = if value.is_array() {
+        crate::ThemeTable { palettes: serde_json::from_value(value).map_err(|e| bad(CMD, format!("{path}: {e}")))?, light: None, dark: None }
+    } else {
+        serde_json::from_value::<crate::ThemeTable>(value).map_err(|e| bad(CMD, format!("{path}: {e}")))?
+    };
+    // A file that only says `kind` still names its light and dark palettes.
+    if incoming.light.is_none() {
+        incoming.light = incoming.palettes.iter().find(|q| q.kind == "light").map(|q| q.id.clone());
+    }
+    if incoming.dark.is_none() {
+        incoming.dark = incoming.palettes.iter().find(|q| q.kind == "dark").map(|q| q.id.clone());
+    }
+    incoming.normalize();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    {
+        let table = &mut s.prefs.theme_table;
+        for mut palette in incoming.palettes {
+            if table.palettes.len() >= crate::MAX_THEME_PALETTES && table.index(&palette.id).is_none() {
+                break;
+            }
+            if let Some(i) = table.index(&palette.id) {
+                palette.kind = String::new();
+                table.palettes[i] = palette;
+                updated += 1;
+            } else {
+                if palette.id.is_empty() {
+                    palette.id = table.next_id();
+                }
+                palette.name = table.unique_name(&palette.name);
+                palette.kind = String::new();
+                table.palettes.push(palette);
+                added += 1;
+            }
+        }
+        if incoming.light.is_some() {
+            table.light = incoming.light;
+        }
+        if incoming.dark.is_some() {
+            table.dark = incoming.dark;
+        }
+        table.normalize();
+    }
+    s.prefs_unsaved = true;
+    Ok(json!({"added": added, "updated": updated, "palettes": s.prefs.theme_table.palettes.len(), "path": path}))
+}
+
 /// Switch the tool, unless the file is read-only and this tool needs editing.
 pub(crate) fn tool(s: &mut Session, t: ToolId) -> Result<Value> {
     // A file you can't edit now (view only, or on its way to a server): moving around only, and
@@ -584,6 +799,53 @@ pub fn specs() -> Vec<CommandSpec> {
             s.prefs.accent = accent;
             Ok(json!({"accent": s.prefs.accent}))
         }),
+        // Preferences ▸ Theme colours: the fixed slots with palette columns. One palette can be the
+        // light theme and one the dark theme; the rest stay in the table, unused.
+        spec!(
+            "theme.addPalette",
+            "Add a theme colour column",
+            "{name?}  a new palette column in Preferences ▸ Theme colours (unused until it is set as the light or dark theme) → {palette, palettes}",
+            false,
+            theme_add
+        ),
+        spec!(
+            "theme.setPaletteKind",
+            "Use a palette for the light or dark theme",
+            "{palette, kind: light|dark|blank}  blank keeps the column but stops using it; the palette that had the role goes back to unused → {palette, kind, light, dark}",
+            false,
+            theme_kind
+        ),
+        spec!(
+            "theme.setColor",
+            "Set a theme colour",
+            "{palette, slot, color}  one fixed slot of one palette (#rgb, #rrggbb or #rrggbbaa; blank: follow the built-in theme again) → {palette, slot, color}",
+            false,
+            theme_color_set
+        ),
+        spec!("theme.renamePalette", "Rename a palette", "{palette, name} → {palette, name}", false, theme_rename),
+        spec!(
+            "theme.duplicatePalette",
+            "Duplicate a palette",
+            "{palette}  the copy goes right after the column and is unused → {palette, name}",
+            false,
+            theme_duplicate
+        ),
+        spec!("theme.movePalette", "Move a palette column", "{palette, to (0-based index)} → {palette, to}", false, theme_move),
+        spec!("theme.removePalette", "Delete a palette column", "{palette} → {removed, palettes}", false, theme_remove),
+        spec!(
+            "theme.exportTable",
+            "Export the theme colours",
+            "{path}  writes the whole table (palettes and which is the light and dark theme) as JSON",
+            false,
+            theme_export
+        ),
+        spec!(
+            "theme.importTable",
+            "Import theme colours",
+            "{path}  merges a JSON table (the exported file or a bare array of palettes): a palette with an id already here is replaced, a new one appended → {added, updated, palettes}",
+            false,
+            theme_import
+        ),
         spec!("app.preferences", "Preferences", "{}", false, |s, _| ui(s, "dialog.preferences")),
         spec!("app.actions", "Actions", "{}", false, |s, _| ui(s, "palette.actions")),
         spec!("help.shortcuts", "Keyboard shortcuts", "{}", false, |s, _| ui(s, "panel.shortcuts")),
