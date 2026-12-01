@@ -16,18 +16,18 @@ use std::rc::Rc;
 use figcraft_engine::{ThemePalette, ThemeTable};
 use figcraft_i18n::{languages, tr, trf};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, TitlebarOptions,
-    Window, WindowAppearance, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 use serde_json::{Value, json};
 
+use crate::CanvasView;
 use crate::canvas::geom::Color32;
 use crate::inline_input::{EditState, InlineInput};
 use crate::menu_card;
 use crate::theme::{Accent, THEME_SLOTS, Tokens};
 use crate::widgets::icon::{Icon, paint as paint_icon};
 use crate::widgets::{Dropdown, IconButton, SegItem, Segmented, Slot, TextField, Width, popup_backdrop, rgba, text_field, tokens};
-use crate::CanvasView;
 
 /// The preferences window's size when it opens (it is resizable; the table scrolls).
 const WINDOW_W: f32 = 920.0;
@@ -415,9 +415,7 @@ impl PrefsView {
     }
 
     fn export_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(path) =
-            rfd::FileDialog::new().set_file_name("theme-colours.json").add_filter("JSON", &["json"]).save_file()
-        else {
+        let Some(path) = rfd::FileDialog::new().set_file_name("theme-colours.json").add_filter("JSON", &["json"]).save_file() else {
             return;
         };
         let path = path.to_string_lossy().to_string();
@@ -536,16 +534,7 @@ impl PrefsView {
     // ── Frame pieces ────────────────────────────────────────────────────────
 
     fn sidebar(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let mut col = div()
-            .w(px(SIDEBAR_W))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .py(px(14.0))
-            .px(px(10.0))
-            .bg(rgba(t.canvas));
+        let mut col = div().w(px(SIDEBAR_W)).h_full().flex_none().flex().flex_col().gap(px(2.0)).py(px(14.0)).px(px(10.0)).bg(rgba(t.canvas));
 
         for page in Page::ALL {
             let active = self.page == page;
@@ -591,17 +580,7 @@ impl PrefsView {
             Page::Theme => self.page_theme(snap, t, window, cx),
             Page::Sharing => self.page_sharing(t, cx),
         };
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .px(px(PAGE_PAD))
-            .pt(px(18.0))
-            .pb(px(10.0))
-            .child(inner)
-            .child(self.status.clone())
+        div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().px(px(PAGE_PAD)).pt(px(18.0)).pb(px(10.0)).child(inner).child(self.status.clone())
     }
 
     fn page_general(&self, snap: &Snap, t: &Tokens, cx: &mut Context<Self>) -> Div {
@@ -765,9 +744,8 @@ impl PrefsView {
         let summary = format!("{}: {}     {}: {}", tr("Light"), name_in_use(&table.light), tr("Dark"), name_in_use(&table.dark));
 
         let mut root = div().w_full().flex_1().min_h(px(0.0)).flex().flex_col().child(header);
-        root = root.child(
-            div().w_full().pt(px(4.0)).pb(px(8.0)).text_size(px(9.0)).text_color(rgba(t.text_tertiary)).child(SharedString::from(summary)),
-        );
+        root = root
+            .child(div().w_full().pt(px(4.0)).pb(px(8.0)).text_size(px(9.0)).text_color(rgba(t.text_tertiary)).child(SharedString::from(summary)));
 
         // ── the table: header and rows share one horizontal scroll ──
         let total_w = NAME_W + COL_W * cols as f32 + ADD_W;
@@ -853,10 +831,7 @@ impl PrefsView {
 
         let this = cx.entity();
         head = head.child(div().w(px(ADD_W)).h_full().flex_none().flex().items_center().justify_center().child(
-            IconButton::new(Icon::Plus)
-                .size(22.0)
-                .id("prefs-theme-add")
-                .on_click(move |_e, _w, cx| this.update(cx, |this, cx| this.add_palette(cx))),
+            IconButton::new(Icon::Plus).size(22.0).id("prefs-theme-add").on_click(move |_e, _w, cx| this.update(cx, |this, cx| this.add_palette(cx))),
         ));
 
         let mut body_rows = div().w(px(total_w)).flex().flex_col().flex_none();
@@ -896,15 +871,7 @@ impl PrefsView {
                             let (p, s) = (palette_id.clone(), slot_key.clone());
                             this.update(cx, |this, cx| this.open_picker(&p, &s, e.position, w, cx));
                         })
-                        .child(
-                            div()
-                                .size(px(14.0))
-                                .flex_none()
-                                .rounded(px(3.0))
-                                .bg(rgba(color))
-                                .border_1()
-                                .border_color(rgba(t.border_strong)),
-                        )
+                        .child(div().size(px(14.0)).flex_none().rounded(px(3.0)).bg(rgba(color)).border_1().border_color(rgba(t.border_strong)))
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -916,23 +883,28 @@ impl PrefsView {
             body_rows = body_rows.child(row_el);
         }
 
-        let table_el = div()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(rgba(t.border))
-            .overflow_hidden()
-            .child(
-                div().id("prefs-theme-hscroll").size_full().overflow_x_scroll().track_scroll(&self.hscroll).child(
-                    div().h_full().w(px(total_w)).flex_none().flex().flex_col().child(head).child(
-                        div().h(px(1.0)).w_full().flex_none().bg(rgba(t.border)),
-                    ).child(
-                        div().id("prefs-theme-vscroll").flex_1().min_h(px(0.0)).w_full().overflow_y_scroll().track_scroll(&self.vscroll).child(body_rows),
+        let table_el = div().w_full().flex_1().min_h(px(0.0)).rounded(px(8.0)).border_1().border_color(rgba(t.border)).overflow_hidden().child(
+            div().id("prefs-theme-hscroll").size_full().overflow_x_scroll().track_scroll(&self.hscroll).child(
+                div()
+                    .h_full()
+                    .w(px(total_w))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(head)
+                    .child(div().h(px(1.0)).w_full().flex_none().bg(rgba(t.border)))
+                    .child(
+                        div()
+                            .id("prefs-theme-vscroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.vscroll)
+                            .child(body_rows),
                     ),
-                ),
-            );
+            ),
+        );
         root.child(table_el)
     }
 
@@ -962,19 +934,7 @@ impl PrefsView {
                 })
             };
             let no_sub: menu_card::OnSub = Rc::new(|_i: usize, _w: &mut Window, _cx: &mut App| {});
-            layers.push(menu_card::card(
-                popup.left,
-                popup.top,
-                Width::Fit,
-                28.0,
-                &popup.items,
-                None,
-                on_pick,
-                no_sub.clone(),
-                no_sub,
-                window,
-                vh,
-            ));
+            layers.push(menu_card::card(popup.left, popup.top, Width::Fit, 28.0, &popup.items, None, on_pick, no_sub.clone(), no_sub, window, vh));
         }
 
         if let Some(state) = &self.color {
@@ -1049,9 +1009,15 @@ impl Render for PrefsView {
             .bg(rgba(t.panel))
             .child(crate::title_bar::title_bar(title, false))
             .child(
-                div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(sidebar).child(
-                    div().w(px(1.0)).h_full().flex_none().bg(rgba(t.border)),
-                ).child(body),
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(sidebar)
+                    .child(div().w(px(1.0)).h_full().flex_none().bg(rgba(t.border)))
+                    .child(body),
             )
             .children(layers)
     }

@@ -396,11 +396,7 @@ fn theme_import(s: &mut Session, p: &Value) -> Result<Value> {
     let text = std::fs::read_to_string(&path).map_err(|e| bad(CMD, format!("reading {path}: {e}")))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| bad(CMD, format!("{path} is not JSON: {e}")))?;
     let mut incoming = if value.is_array() {
-        crate::ThemeTable {
-            palettes: serde_json::from_value(value).map_err(|e| bad(CMD, format!("{path}: {e}")))?,
-            light: None,
-            dark: None,
-        }
+        crate::ThemeTable { palettes: serde_json::from_value(value).map_err(|e| bad(CMD, format!("{path}: {e}")))?, light: None, dark: None }
     } else {
         serde_json::from_value::<crate::ThemeTable>(value).map_err(|e| bad(CMD, format!("{path}: {e}")))?
     };
@@ -827,7 +823,13 @@ pub fn specs() -> Vec<CommandSpec> {
             theme_color_set
         ),
         spec!("theme.renamePalette", "Rename a palette", "{palette, name} → {palette, name}", false, theme_rename),
-        spec!("theme.duplicatePalette", "Duplicate a palette", "{palette}  the copy goes right after the column and is unused → {palette, name}", false, theme_duplicate),
+        spec!(
+            "theme.duplicatePalette",
+            "Duplicate a palette",
+            "{palette}  the copy goes right after the column and is unused → {palette, name}",
+            false,
+            theme_duplicate
+        ),
         spec!("theme.movePalette", "Move a palette column", "{palette, to (0-based index)} → {palette, to}", false, theme_move),
         spec!("theme.removePalette", "Delete a palette column", "{palette} → {removed, palettes}", false, theme_remove),
         spec!(
