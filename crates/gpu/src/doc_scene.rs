@@ -133,6 +133,32 @@ pub fn build_subtree_with(doc: &Document, id: NodeId, view: &Viewport, materials
     scene
 }
 
+/// Build several root subtrees in the order given (bottom to top), transparent where nothing
+/// paints — a raster export of a selection. Each root draws at its page position; the caller's
+/// viewport crops the result exactly like the CPU `render_area`.
+pub fn build_selection(doc: &Document, ids: &[NodeId], view: &Viewport) -> Scene {
+    build_selection_with(doc, ids, view, &Materials::default())
+}
+
+/// [`build_selection`] with item materials. A material nested inside an isolated group is refused:
+/// the group's own target is transparent where the material would read its backdrop.
+pub fn build_selection_with(doc: &Document, ids: &[NodeId], view: &Viewport, materials: &Materials) -> Scene {
+    let mut scene = Scene::new(view.width, view.height);
+    let view_xf = view.affine();
+    let scale = {
+        let c = view_xf.as_coeffs();
+        (c[0] * c[0] + c[1] * c[1]).sqrt()
+    };
+    for id in ids {
+        walk(doc, *id, view_xf, scale, Clip::NONE, 1.0, &mut scene, 0, false, materials);
+    }
+    if items_material_in_group(&scene.items) {
+        scene.unsupported("material-group", "a material is nested inside an isolated group layer");
+    }
+    scene.merge_adjacent_plain_rectangles();
+    scene
+}
+
 /// Whether a container's opacity can be pushed onto exactly one visible leaf. This is the only
 /// group-opacity shape the current painter's-order pass can make exact: with one leaf there is no
 /// self-overlap to compose before multiplying, and the leaf's own `opacity` already multiplies its

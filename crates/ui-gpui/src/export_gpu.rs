@@ -77,11 +77,12 @@ fn render_export(doc: &Document, ids: &[NodeId], area: Rect, scale: f64) -> Opti
         return None;
     }
 
-    // One subtree whose materials all run on the item channel: draw it in the same scene the
-    // canvas uses and do not start the legacy whole-page runner at all. Multi-selection, page
-    // exports and materials with their own bindings keep the CPU + `ShadeBoard` path below.
-    if let [id] = ids
-        && !doc.pages.contains(id)
+    // Every selected root whose materials all run on the item channel: draw them in the same scene
+    // the canvas uses (one root is a subtree, several are a selection) and do not start the legacy
+    // whole-page runner at all. Page exports and materials with their own bindings keep the CPU +
+    // `ShadeBoard` path below.
+    if !ids.is_empty()
+        && !ids.iter().any(|id| doc.pages.contains(id))
         && crate::canvas::render_worker::page_materials_served(doc, page)
         && area.x0.is_finite()
         && area.y0.is_finite()
@@ -96,7 +97,12 @@ fn render_export(doc: &Document, ids: &[NodeId], area: Rect, scale: f64) -> Opti
         if width <= 16_384.0 && height <= 16_384.0 {
             let viewport = Viewport { origin: (area.x0, area.y0), scale, width: width as u32, height: height as u32 };
             let materials = crate::canvas::render_worker::served_materials(doc, page);
-            if let Some(data) = figcraft_gpu::render::render_document_if_gpu_with_materials(doc, *id, &viewport, &materials) {
+            let data = if let [id] = ids {
+                figcraft_gpu::render::render_document_if_gpu_with_materials(doc, *id, &viewport, &materials)
+            } else {
+                figcraft_gpu::render::render_selection_if_gpu_with_materials(doc, ids, &viewport, &materials)
+            };
+            if let Some(data) = data {
                 return figcraft_render::pixmap_from_premultiplied_rgba(data, viewport.width, viewport.height);
             }
         }
@@ -205,6 +211,58 @@ mod tests {
         let tol = figcraft_gpu::diff::Tolerance { per_channel: 2, max_bad_ratio: 0.02 };
         let report = figcraft_gpu::diff::compare_interiors(cpu.data(), pix.data(), 200, 200, tol).expect("same size");
         assert!(report.passes(tol), "{}", report.summary());
+    }
+
+    /// A multi-layer selection is one scene: both roots reach the GPU item channel, with their
+    /// materials, in one export. This is the path that used to fall back to CPU + `ShadeBoard`.
+    #[test]
+    fn a_multi_layer_selection_exports_through_the_item_scene() {
+        if WgslRunner::new().is_none() {
+            eprintln!("skip: no GPU adapter");
+            return;
+        }
+        install();
+        let mut doc = Document::default();
+        let page = doc.pages[0];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shader = root.join("assets/wgsl/noise.wgsl").to_string_lossy().to_string();
+        let mut frames = Vec::new();
+        for x in [0.0, 120.0] {
+            let frame = doc.create(page, figcraft_doc::NodeKind::Frame, "Frame", x, 0.0, 100.0, 100.0).expect("a frame");
+            let rect = doc
+                .create(frame, figcraft_doc::NodeKind::Rectangle, "Rect", 10.0, 10.0, 40.0, 40.0)
+                .expect("a rectangle");
+            if let Ok(node) = doc.get_mut(rect) {
+                node.fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+                let mut params = std::collections::BTreeMap::new();
+                params.insert("u.kind".into(), 1.0);
+                params.insert("u.size".into(), 40.0);
+                params.insert("u.density".into(), 100.0);
+                params.insert("u.color_r".into(), 1.0);
+                params.insert("u.color_g".into(), 0.0);
+                params.insert("u.color_b".into(), 0.0);
+                params.insert("u.color_a".into(), 1.0);
+                params.insert("u.sec_r".into(), 1.0);
+                params.insert("u.sec_g".into(), 0.0);
+                params.insert("u.sec_b".into(), 0.0);
+                params.insert("u.sec_a".into(), 1.0);
+                let binding = crate::wgsl_material::WgslMaterialBinding::new(shader.clone()).with_params(params);
+                node.plugin_data.insert(crate::wgsl_material::BINDING_KEY.into(), binding.to_json());
+            }
+            frames.push(frame);
+        }
+        let area = Rect::new(0.0, 0.0, 220.0, 100.0);
+        let cpu = figcraft_render::render_area(&doc, &frames, area, 1.0).expect("cpu render");
+        let gpu = figcraft_render::render_area_for_export(&doc, &frames, area, 1.0).expect("gpu render");
+        assert_eq!((cpu.width(), cpu.height()), (gpu.width(), gpu.height()), "the selection keeps the CPU size");
+        let at = |p: &Pixmap, x: usize, y: usize| {
+            let i = (y * p.width() as usize + x) * 4;
+            [p.data()[i], p.data()[i + 1], p.data()[i + 2], p.data()[i + 3]]
+        };
+        for x in [30usize, 150] {
+            let (c, g) = (at(&cpu, x, 30), at(&gpu, x, 30));
+            assert_ne!(c, g, "every selected root must take its bound material: x={x} cpu={c:?} gpu={g:?}");
+        }
     }
 
     #[test]

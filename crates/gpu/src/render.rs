@@ -3603,7 +3603,19 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         max_side: u32,
         materials: &doc_scene::Materials,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_document_tiled_impl(doc, id, viewport, max_side, ExportControl::default(), Some(materials))
+        self.render_roots_tiled_impl(doc, &[id], viewport, max_side, ExportControl::default(), Some(materials))
+    }
+
+    /// Draw several root subtrees (a selection, bottom to top) into one frame, with the front end's
+    /// item-contract materials. Used by a raster export of a multi-layer selection.
+    pub fn render_selection_with_materials(
+        &mut self,
+        doc: &Document,
+        ids: &[NodeId],
+        viewport: &Viewport,
+        materials: &doc_scene::Materials,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_roots_tiled_impl(doc, ids, viewport, self.max_side, ExportControl::default(), Some(materials))
     }
 
     /// [`render_document_tiled`](Self::render_document_tiled) with a cancel token and progress
@@ -3617,18 +3629,21 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
         max_side: u32,
         control: ExportControl<'_>,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_document_tiled_impl(doc, id, viewport, max_side, control, None)
+        self.render_roots_tiled_impl(doc, &[id], viewport, max_side, control, None)
     }
 
-    fn render_document_tiled_impl(
+    fn render_roots_tiled_impl(
         &mut self,
         doc: &Document,
-        id: NodeId,
+        ids: &[NodeId],
         viewport: &Viewport,
         max_side: u32,
         mut control: ExportControl<'_>,
         materials: Option<&doc_scene::Materials>,
     ) -> Result<Vec<u8>, RenderError> {
+        if ids.is_empty() {
+            return Err(RenderError::Size("the frame has no roots".into()));
+        }
         let (w, h) = (viewport.width, viewport.height);
         if w == 0 || h == 0 {
             return Err(RenderError::Size("the frame has no drawable size".into()));
@@ -3659,9 +3674,18 @@ fn vs_host(@builtin(vertex_index) index: u32) -> HostOut {
             return Err(err);
         }
 
-        let build = |view: &Viewport| match materials {
-            Some(materials) => doc_scene::build_subtree_with(doc, id, view, materials),
-            None => doc_scene::build_subtree(doc, id, view),
+        let build = |view: &Viewport| {
+            if let [id] = ids {
+                match materials {
+                    Some(materials) => doc_scene::build_subtree_with(doc, *id, view, materials),
+                    None => doc_scene::build_subtree(doc, *id, view),
+                }
+            } else {
+                match materials {
+                    Some(materials) => doc_scene::build_selection_with(doc, ids, view, materials),
+                    None => doc_scene::build_selection(doc, ids, view),
+                }
+            }
         };
         let full = build(viewport);
         if !full.is_supported() {
@@ -4837,6 +4861,21 @@ pub fn render_document_if_gpu_with_materials(
     let global = global()?;
     let mut renderer = global.lock().ok()?;
     renderer.render_document_with_materials(doc, id, viewport, materials).ok()
+}
+
+/// [`render_document_if_gpu_with_materials`] for a multi-layer selection.
+pub fn render_selection_if_gpu_with_materials(
+    doc: &Document,
+    ids: &[NodeId],
+    viewport: &Viewport,
+    materials: &doc_scene::Materials,
+) -> Option<Vec<u8>> {
+    if !crate::prefs::effective().is_gpu() {
+        return None;
+    }
+    let global = global()?;
+    let mut renderer = global.lock().ok()?;
+    renderer.render_selection_with_materials(doc, ids, viewport, materials).ok()
 }
 
 /// A document-space matrix as the affine helper `scene` expects, for callers that build scenes.
